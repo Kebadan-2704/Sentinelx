@@ -1,0 +1,69 @@
+{
+  "rules": {
+    "safety-device": {
+      "current": {
+        ".read": true,
+        ".write": "auth != null"
+      },
+      "history": {
+        ".read": "auth != null",
+        ".write": "auth != null",
+        ".indexOn": ["epochTime"]
+      },
+      "alerts": {
+        "latest": {
+          ".read": true,
+          ".write": "auth != null"
+        },
+        "history": {
+          ".read": "auth != null",
+          ".write": "auth != null",
+          ".indexOn": ["epochTime"],
+          "$alertId": {
+            "acknowledged": {
+              ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'supervisor')"
+            },
+            "acknowledgedBy": {
+              ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'supervisor')"
+            },
+            "acknowledgedAt": {
+              ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'supervisor')"
+            },
+            "notes": {
+              ".write": "auth != null"
+            }
+          }
+        }
+      },
+      "device": {
+        ".read": true,
+        ".write": "auth != null"
+      },
+      "thresholds": {
+        ".read": true,
+        ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'admin'"
+      },
+      "threshold_changelog": {
+        ".read": "auth != null",
+        ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'admin'"
+      },
+      "debug_history": {
+        ".read": "auth != null",
+        ".write": "auth != null",
+        ".indexOn": ["epochTime"]
+      }
+    },
+    "config": {
+      "thresholds": {
+        ".read": true,
+        ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'admin'"
+      }
+    },
+    "users": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid"
+      }
+    }
+  }
+}

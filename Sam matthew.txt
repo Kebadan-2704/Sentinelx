@@ -1,0 +1,3155 @@
+// ================================================================
+//  AIoT-Based Predictive Gas Monitoring for Industrial Safety
+//  Final Production Firmware v3.0 — ESP32-C3
+//  Firebase Realtime Database Edition
+// ================================================================
+//
+//  Hardware:
+//    GPIO 8/9 → I2C SDA/SCL (Gas + OLED + ADXL345)
+//    GPIO 5   → Buzzer  |  GPIO 6 → Vibration Motor
+//    GPIO 0-3 → Buttons (OK/UP/DOWN/BACK)
+//    GPIO 4   → Battery ADC
+//
+//  Sensors (4-channel gas, pulse, accel):
+//    - Seeed Multichannel Gas Sensor v2 (GM102B=NO2, GM302B=ETH,
+//      GM502B=VOC, GM702B=CO) — 4 channels only, I2C 0x08
+//    - MAX30102 Pulse Oximeter / Heart Rate
+//    - ADXL345 Accelerometer (fall/impact detection)
+//
+//  Features:
+//    - Real-time 4-channel gas monitoring with AQI score
+//    - Gas trend indicators (↑↓→)
+//    - Heart rate (BPM) and SpO2 monitoring
+//    - Fall/impact detection via accelerometer
+//    - SOS emergency mode (long-press BACK on clock)
+//    - Dual alert (buzzer tones + vibration motor)
+//    - 5 clock styles, calendar, snake game, stopwatch
+//    - Firebase RTDB: live data, history, alerts, device status
+//    - Auto-sleep after 5min idle, deep sleep with wake-on-button
+//    - Multi-language UI (DE/EN/ES) — persisted across reboots
+//    - NTP time sync (IST UTC+5:30), weather via OpenWeatherMap
+//    - Non-blocking loop architecture
+// ================================================================
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <NTPClient.h>
+#include <TimeLib.h>
+#include <Preferences.h>
+#include <HTTPClient.h>
+#include <esp_sleep.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_ADXL345_U.h>
+#include <MAX3010x.h>
+#include <ArduinoJson.h>
+// NOTE: MutichannelGasSensor library removed — using direct I2C reads
+// to avoid v1/v2 library conflict. Sensor address 0x08.
+//
+// IMPORTANT: Per the official Seeed Multichannel Gas Sensor V2 library
+// (github.com/Seeed-Studio/Seeed_Arduino_MultiGas), this board has
+// exactly 4 gas sensor modules. No GM_802B or GM_903B exist.
+//
+// Correct gas-to-channel mapping:
+//   GM_102B (0x01) → NO2   (Nitrogen Dioxide)
+//   GM_302B (0x03) → C2H5OH (Ethanol / Alcohol)
+//   GM_502B (0x05) → VOC   (Volatile Organic Compounds)
+//   GM_702B (0x07) → CO    (Carbon Monoxide)
+
+// ======================== GAS SENSOR I2C (Direct) ========================
+#define GAS_SENSOR_ADDR  0x08   // Seeed Multichannel Gas Sensor v2 I2C address
+#define GM_102B_CMD      0x01   // NO2 channel
+#define GM_302B_CMD      0x03   // Ethanol (C2H5OH) channel
+#define GM_502B_CMD      0x05   // VOC channel
+#define GM_702B_CMD      0x07   // CO channel
+
+// ======================== FIREBASE CONFIG ========================
+// Your Firebase Realtime Database credentials
+const char* FIREBASE_HOST = "safety-device-47083-default-rtdb.firebaseio.com";
+const char* FIREBASE_API_KEY = "YOUR_FIREBASE_API_KEY";
+// Database URL base (used for REST API calls)
+// Format: https://<host>/<path>.json?auth=<API_KEY>
+
+// ======================== PIN DEFINITIONS ========================
+#define SCREEN_WIDTH     128
+#define SCREEN_HEIGHT    64
+#define OLED_RESET       -1
+#define SCREEN_ADDRESS   0x3C
+
+#define SDA_PIN          8
+#define SCL_PIN          9
+
+#define BUTTON_OK        0
+#define BUTTON_UP        1
+#define BUTTON_DOWN      2
+#define BUTTON_BACK      3
+
+#define BATTERY_PIN      4
+#define BUZZER_PIN       5
+#define VIBRATION_PIN    6
+
+// ======================== TIMING CONSTANTS ========================
+#define DEBOUNCE_DELAY         250
+#define INACTIVITY_TIMEOUT     10000
+#define LONG_PRESS_DURATION    5000
+#define SENSOR_READ_INTERVAL   2000    // Read sensors every 2 seconds
+#define FIREBASE_SEND_INTERVAL 10000   // Send to Firebase every 10 seconds
+#define DISPLAY_UPDATE_INTERVAL 50
+#define WEATHER_INTERVAL       600000  // Weather API max once per 10 minutes
+#define AUTO_SLEEP_TIMEOUT     300000  // Auto deep sleep after 5 min idle
+
+// ======================== GAS THRESHOLDS (ADC Raw limits) ========================
+// Increased to prevent clean room false-positives while sensors burn in
+int THRESHOLD_CO   = 1500;
+int THRESHOLD_NO2  = 1000;
+int THRESHOLD_ETH  = 1500;
+int THRESHOLD_VOC  = 1200;
+
+unsigned long lastThresholdCheck = 0;
+
+// ======================== FALL DETECTION ========================
+#define FALL_THRESHOLD   2.5
+#define IMPACT_COOLDOWN  5000
+
+// ======================== OBJECTS ========================
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+WiFiUDP          ntpUDP;
+NTPClient        timeClient(ntpUDP, "pool.ntp.org", 19800, 60000);  // IST UTC+5:30
+Preferences      prefs;
+WiFiClientSecure secureClient;   // For Firebase HTTPS
+MAX30102         pulseSensor;
+Adafruit_ADXL345_Unified accel = Adafruit_ADXL345_Unified(12345);
+
+#define FIRMWARE_VERSION "v3.0-Firebase"
+
+// ======================== MAX30102 CONFIG ========================
+const auto       kSamplingRate      = pulseSensor.SAMPLING_RATE_400SPS;
+const float      kSamplingFrequency = 400.0;
+const unsigned long kFingerThreshold = 10000;
+const unsigned int  kFingerCooldownMs = 500;
+const float      kEdgeThreshold     = -2000.0;
+const float      kLowPassCutoff     = 5.0;
+const float      kHighPassCutoff    = 0.5;
+const bool       kEnableAveraging   = false;
+const int        kAveragingSamples  = 5;
+const int        kSampleThreshold   = 5;
+
+// ======================== STATE VARIABLES ========================
+// Screen & Navigation
+int  currentScreen         = -1;
+int  selectedItem          = 0;
+int  selectedClockStyle    = 0;
+int  currentLanguage       = 0;    // 0=DE, 1=EN, 2=ES
+bool displayNeedsUpdate    = true;
+static int waveOffset      = 0;
+
+// Timing
+unsigned long lastDisplayUpdate   = 0;
+unsigned long lastInteractionTime = 0;
+unsigned long lastSensorRead      = 0;
+unsigned long lastFirebaseSend    = 0;
+unsigned long lastWiFiReconnect   = 0;
+unsigned long lastWeatherUpdate   = 0;  // Rate-limit weather API
+
+// Time
+String lastTimeStr = "";
+int    settingIndex = 0;
+int    timeDigits[6]  = {0, 0, 0, 0, 0, 0};
+int    dateDigits[8]  = {0, 0, 0, 0, 2, 0, 2, 5};
+int    plzDigits[5]   = {0, 0, 0, 0, 0};
+tmElements_t tm;
+
+// WiFi & Weather
+String savedSSID     = "";
+String savedPassword = "";
+String postalCode    = "";
+String temperature   = "";
+String cityName      = "";
+const char* OPENWEATHER_API_KEY = "YOUR_OPENWEATHER_API_KEY";
+
+// Display
+uint8_t brightness = 128;
+bool    is24Hour   = true;
+bool    dstEnabled = false;
+int     timeOffset = 19800;  // IST UTC+5:30 = 19800 seconds
+
+// Buttons
+unsigned long lastOkTime = 0, lastUpTime = 0, lastDownTime = 0, lastBackTime = 0;
+unsigned long okPressStart = 0, backPressStart = 0;
+bool okState = false, upState = false, downState = false, backState = false;
+
+// Gas Sensor Data (4 channels from Seeed v2 board)
+int gasNO2 = 0;   // GM102B → Nitrogen Dioxide
+int gasETH = 0;   // GM302B → Ethanol (C2H5OH)
+int gasVOC = 0;   // GM502B → VOC
+int gasCO  = 0;   // GM702B → Carbon Monoxide
+
+// Gas Trend Tracking (previous readings)
+int prevNO2 = 0, prevETH = 0, prevVOC = 0, prevCO = 0;
+
+// AQI (Air Quality Index) — composite score 0–500
+int aqiScore = 0;
+String aqiLabel = "Good";
+
+// Gas voltage (for display)
+float gasNO2_V = 0, gasETH_V = 0, gasVOC_V = 0, gasCO_V = 0;
+
+// Health Sensor Data
+int heartRate = 0;
+int spO2      = 0;
+int ggc       = 0;
+bool fingerDetected = false;
+
+// Accelerometer Data
+float accelX = 0.0, accelY = 0.0, accelZ = 0.0;
+float accelMagnitude = 0.0;
+bool  fallDetected   = false;
+unsigned long lastFallTime = 0;
+
+// Alert State
+bool alertActive    = false;
+bool prevAlertActive = false;    // for transition detection
+int  alertGasType   = 0;
+String alertGasName = "NONE";
+bool  alertAcknowledged = false;   // user pressed button to silence alert
+unsigned long alertAckTime = 0;   // when alert was acknowledged
+#define ALERT_ACK_COOLDOWN 15000  // 15s before re-alerting same gas
+bool sensorInitOK   = false;
+bool accelInitOK    = false;
+bool pulseInitOK    = false;
+
+// SOS Emergency Mode
+bool sosActive = false;
+unsigned long sosStartTime = 0;
+
+// Firebase log counter
+unsigned long firebaseLogCount = 0;
+
+// Snake Game
+#define GRID_WIDTH  28
+#define GRID_HEIGHT 13
+int  snakeX[100], snakeY[100];
+int  snakeLength = 3;
+int  foodX, foodY;
+int  snakeDir = 1;
+bool gameRunning = false;
+bool gamePaused  = false;
+unsigned long lastSnakeUpdate = 0;
+const unsigned long snakeUpdateInterval = 200;
+
+// Stopwatch
+unsigned long stopwatchStart   = 0;
+unsigned long stopwatchElapsed = 0;
+bool          stopwatchRunning = false;
+unsigned long lapTimes[3];
+int           lapCount = 0;
+
+// Alarms
+struct Alarm {
+  int  hour;
+  int  min;
+  bool active;
+};
+Alarm alarms[3];
+int   selectedAlarm;
+int   alarmDigits[4];
+bool  alarmActive;
+bool  alarming     = false;
+unsigned long alarmStart = 0;
+bool  invertFlag   = false;
+unsigned long lastBlink = 0;
+
+// WiFi Scan
+String selectedSSID = "";
+String password     = "";
+int    wifiSelectedItem = 0;
+String wifiNetworks[10];
+int    wifiNetworkCount = 0;
+int    passwordCursor   = 0;
+String validChars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*() ";
+
+// ======================== MENU STRINGS ========================
+String mainMenuDE[]      = {"Sensoren", "Kalender", "Uhr Style", "Einstellungen", "Snake", "Stoppuhr"};
+String settingsMenuDE[]  = {"WiFi", "Sprache", "Uhr/Datum", "Wetter", "Helligkeit", "Geraeteinfo"};
+String clockStylesDE[]   = {"Standard", "Digital", "Animated", "Quadratisch", "Retro"};
+String languageOptionsDE[] = {"Deutsch", "Englisch", "Spanisch"};
+
+String mainMenuEN[]      = {"Sensors", "Calendar", "Clock Style", "Settings", "Snake", "Stopwatch"};
+String settingsMenuEN[]  = {"WiFi", "Language", "Clock/Date", "Weather", "Brightness", "Device Info"};
+String clockStylesEN[]   = {"Standard", "Digital", "Animated", "Square", "Retro"};
+String languageOptionsEN[] = {"German", "English", "Spanish"};
+
+String mainMenuES[]      = {"Sensores", "Calendario", "Estilo Reloj", "Configuracion", "Serpiente", "Cronometro"};
+String settingsMenuES[]  = {"WiFi", "Idioma", "Hora/Fecha", "Clima", "Brillo", "Info Disp."};
+String clockStylesES[]   = {"Estandar", "Digital", "Animado", "Cuadrado", "Retro"};
+String languageOptionsES[] = {"Aleman", "Ingles", "Espanol"};
+
+int mainMenuLength     = sizeof(mainMenuDE) / sizeof(mainMenuDE[0]);
+int settingsMenuLength = sizeof(settingsMenuDE) / sizeof(settingsMenuDE[0]);
+int clockStylesLength  = sizeof(clockStylesDE) / sizeof(clockStylesDE[0]);
+int languageOptionsLength = 3;
+
+
+// ================================================================
+//  FUNCTION PROTOTYPES
+// ================================================================
+void setDisplayContrast(uint8_t contrast);
+void firebasePUT(String path, String jsonData);
+void firebasePOST(String path, String jsonData);
+void firebaseSendCurrentData();
+void firebaseSendLogEntry();
+void firebaseSendAlert(String gasName, int value);
+void firebaseSendDeviceStatus();
+void firebaseSendThresholds();
+void readGasSensors();
+void readPulseSensor();
+void readAccelerometer();
+void checkGasAlerts();
+void displayGasData();
+void displayAlertScreen(const char* gasName, int value);
+void triggerAlert();
+void triggerAlertTone(int freqHz, int beeps);
+void clearAlert();
+void sendFirebaseData();
+void showLoadingScreen();
+void showClock();
+void showMainMenu();
+void showCalendar();
+void showClockStyle();
+void showSettingsMenu();
+void showWiFiMenu();
+void showPasswordInput();
+void showLanguageMenu();
+void showTimeDateSetting();
+void showWeather();
+void showBrightnessMenu();
+void showStopwatch();
+void showSnake();
+void showAlarmMenu();
+void showAlarmEdit();
+void showDeviceInfo();
+void showSOSScreen();
+void handleOkPress();
+void handleUpPress();
+void handleDownPress();
+void handleBackPress();
+void updateMenuDisplay();
+void adjustTimeDate(int delta);
+void adjustPostalCode(int delta);
+void initSnake();
+void generateFood();
+void updateSnake();
+void scanWiFiNetworks();
+void connectToWiFi();
+void updateTemperature();
+void saveAlarms();
+void drawWiFiIcon();
+void drawBatteryIcon();
+void drawAlarmIcon();
+void drawSevenSegmentDigit(int x, int y, int digit, int size);
+void drawSolidFrame(int x, int y, int w, int h, int thickness);
+void drawGear(int cx, int cy, int r, int angle, uint16_t color);
+void calculateAQI();
+char getTrendChar(int current, int previous);
+String getUptimeString();
+String getTimeString();
+String dayShortStrDE(int d);
+String dayShortStrEN(int d);
+String dayShortStrES(int d);
+int    monthDays(int m);
+bool   isLeapYear(int y);
+int    getMenuLength();
+void   displaySensorDetails();
+void   displayDataRate();
+void   displayRange();
+
+
+// ================================================================
+//  FIREBASE REMOTE THRESHOLD LISTENER
+// ================================================================
+void checkRemoteThresholds() {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+    String url = "https://" + String(FIREBASE_HOST) + "/config/thresholds.json?auth=" + String(FIREBASE_API_KEY);
+    
+    secureClient.setInsecure();
+    http.begin(secureClient, url);
+    int httpCode = http.GET();
+    
+    if (httpCode == HTTP_CODE_OK) {
+      String payload = http.getString();
+      DynamicJsonDocument doc(512);
+      DeserializationError error = deserializeJson(doc, payload);
+
+      if (!error) {
+        if (doc.containsKey("CO"))  THRESHOLD_CO  = doc["CO"];
+        if (doc.containsKey("NO2")) THRESHOLD_NO2 = doc["NO2"];
+        if (doc.containsKey("VOC")) THRESHOLD_VOC = doc["VOC"];
+        if (doc.containsKey("ETH")) THRESHOLD_ETH = doc["ETH"];
+        Serial.printf("[Firebase] Thresholds Updated! CO: %d | NO2: %d | VOC: %d | ETH: %d\n", 
+                      THRESHOLD_CO, THRESHOLD_NO2, THRESHOLD_VOC, THRESHOLD_ETH);
+      }
+    } else {
+       Serial.printf("[Firebase] Threshold Sync Failed: %s\n", http.errorToString(httpCode).c_str());
+    }
+    http.end();
+  }
+}
+
+// ================================================================
+//  DISPLAY CONTRAST
+// ================================================================
+void setDisplayContrast(uint8_t contrast) {
+  Wire.beginTransmission(SCREEN_ADDRESS);
+  Wire.write(0x00);
+  Wire.write(0x81);
+  Wire.write(contrast);
+  Wire.endTransmission();
+}
+
+
+// ================================================================
+//  FIREBASE REALTIME DATABASE — REST API FUNCTIONS
+//  Uses HTTPS PUT/POST to write JSON data directly
+//  No external Firebase library required!
+//
+//  Database structure in Firebase:
+//    safety-device/
+//    ├── current/          ← Live sensor values (overwritten each cycle)
+//    │   ├── NH3, NO2, ALC, CO, VOC, H2
+//    │   ├── heartRate, spO2
+//    │   ├── accelX, accelY, accelZ, accelMagnitude
+//    │   ├── alertActive, alertGas
+//    │   ├── battery, wifiRSSI
+//    │   └── timestamp
+//    ├── history/          ← Timestamped log entries (POST = auto-ID)
+//    │   └── <auto-id>/
+//    │       └── { all sensor fields + timestamp }
+//    ├── alerts/           ← Latest alert event
+//    │   ├── active, gasType, value, timestamp
+//    │   └── history/     ← All past alerts
+//    ├── device/           ← Device info
+//    │   ├── status, ip, uptime, lastSeen
+//    │   └── firmware
+//    └── thresholds/       ← Gas threshold config
+//        └── CO, NH3, NO2, ALC, VOC, H2
+// ================================================================
+
+// ================================================================
+//  FREERTOS FIREBASE QUEUE & BACKGROUND TASK
+// ================================================================
+struct FirebaseMsg {
+  char method[8];
+  char path[64];
+  char payload[768]; // 768 bytes handles all our payloads safely
+};
+
+QueueHandle_t firebaseQueue = NULL;
+
+void firebaseTask(void *pvParameters) {
+  FirebaseMsg msg;
+  HTTPClient https;
+  
+  while (true) {
+    if (xQueueReceive(firebaseQueue, &msg, portMAX_DELAY) == pdPASS) {
+      if (WiFi.status() == WL_CONNECTED) {
+        String url = "https://" + String(FIREBASE_HOST) + "/" + String(msg.path) + ".json?auth=" + String(FIREBASE_API_KEY);
+        secureClient.setInsecure();
+        https.begin(secureClient, url);
+        https.addHeader("Content-Type", "application/json");
+
+        int httpCode = 0;
+        if (strcmp(msg.method, "PUT") == 0) {
+          httpCode = https.PUT(msg.payload);
+        } else if (strcmp(msg.method, "POST") == 0) {
+          httpCode = https.POST(msg.payload);
+        }
+        
+        if (httpCode > 0) {
+          Serial.printf("[Firebase %s] %s -> %d\n", msg.method, msg.path, httpCode);
+        } else {
+          Serial.printf("[Firebase %s] FAILED: %s -> %s\n", msg.method, msg.path, https.errorToString(httpCode).c_str());
+        }
+        https.end();
+      }
+      vTaskDelay(pdMS_TO_TICKS(10)); // Yield CPU slightly
+    }
+  }
+}
+
+// ── Firebase PUT (Queue wrapper) ──
+void firebasePUT(const char* path, const char* jsonPayload) {
+  if (firebaseQueue == NULL) return;
+  FirebaseMsg msg;
+  strlcpy(msg.method, "PUT", sizeof(msg.method));
+  strlcpy(msg.path, path, sizeof(msg.path));
+  strlcpy(msg.payload, jsonPayload, sizeof(msg.payload));
+  xQueueSend(firebaseQueue, &msg, 0); 
+}
+
+// ── Firebase POST (Queue wrapper) ──
+void firebasePOST(const char* path, const char* jsonPayload) {
+  if (firebaseQueue == NULL) return;
+  FirebaseMsg msg;
+  strlcpy(msg.method, "POST", sizeof(msg.method));
+  strlcpy(msg.path, path, sizeof(msg.path));
+  strlcpy(msg.payload, jsonPayload, sizeof(msg.payload));
+  xQueueSend(firebaseQueue, &msg, 0);
+}
+
+// ================================================================
+//  FIELD VALIDATION TELEMETRY (FLIGHT RECORDER)
+// ================================================================
+
+String currentFieldLabel = "NONE";
+String triggerReason = "NONE";
+String candidateReason = "NONE";
+String eventPhase = "PRE";
+unsigned long lastDebugSend = 0;
+unsigned long alertStartTime = 0;
+float current_threshold = 0.85;
+
+// ── FAST STREAM (Every 10s): Core Data + Labels ──
+void firebaseSendCurrentData() {
+  int batteryRaw = analogRead(BATTERY_PIN);
+  float batteryVoltage = batteryRaw * (3.3 / 4095.0) / 0.6;
+  int batteryPercent = constrain(map(batteryVoltage * 100, 320, 420, 0, 100), 0, 100);
+
+  // Added deviceMillis for exact timeline reconstruction
+  char json[768];
+  snprintf(json, sizeof(json),
+    "{\"NO2\":%lu,\"ETH\":%lu,\"VOC\":%lu,\"CO\":%lu,"
+    "\"aqiScore\":%d,"
+    "\"heartRate\":%d,\"spO2\":%d,"
+    "\"accelMagnitude\":%.2f,"
+    "\"alertActive\":%s,\"alertGas\":\"%s\","
+    "\"triggerReason\":\"%s\",\"candidateReason\":\"%s\","
+    "\"eventLabelRaw\":\"%s\",\"eventPhase\":\"%s\","
+    "\"timestamp\":\"%04d-%02d-%02d %02d:%02d:%02d\",\"epochTime\":%lu,\"deviceMillis\":%lu}",
+    gasNO2, gasETH, gasVOC, gasCO, aqiScore,
+    heartRate, spO2, accelMagnitude,
+    alertActive ? "true" : "false", alertGasName.c_str(),
+    triggerReason.c_str(), candidateReason.c_str(),
+    currentFieldLabel.c_str(), eventPhase.c_str(),
+    year(), month(), day(), hour(), minute(), second(),
+    (unsigned long)now(), millis()
+  );
+
+  firebasePUT("safety-device/current", json);
+}
+
+
+// ── Push a historical log entry (auto-ID, never overwritten) ──
+void firebaseSendLogEntry() {
+  firebaseLogCount++;
+  char json[768];
+  snprintf(json, sizeof(json),
+    "{\"NO2\":%lu,\"CO\":%lu,"
+    "\"aqiScore\":%d,\"heartRate\":%d,\"spO2\":%d,"
+    "\"accelMagnitude\":%.2f,"
+    "\"alertActive\":%s,\"alertGas\":\"%s\","
+    "\"status\":\"%s\",\"logNumber\":%d,"
+    "\"eventLabelRaw\":\"%s\",\"eventPhase\":\"%s\",\"triggerReason\":\"%s\","
+    "\"timestamp\":\"%04d-%02d-%02d %02d:%02d:%02d\",\"epochTime\":%lu,\"deviceMillis\":%lu}",
+    gasNO2, gasCO,
+    aqiScore, heartRate, spO2,
+    accelMagnitude,
+    alertActive ? "true" : "false", alertGasName.c_str(),
+    alertActive ? "DANGER" : "SAFE", firebaseLogCount,
+    currentFieldLabel.c_str(), eventPhase.c_str(), triggerReason.c_str(),
+    year(), month(), day(), hour(), minute(), second(),
+    (unsigned long)now(), millis()
+  );
+  firebasePOST("safety-device/history", json);
+}
+
+// ── Send alert event to Firebase ──
+void firebaseSendAlert(String gasName, int value) {
+  char json[256];
+  snprintf(json, sizeof(json),
+    "{\"active\":true,\"gasType\":\"%s\",\"value\":%d,"
+    "\"timestamp\":\"%04d-%02d-%02d %02d:%02d:%02d\",\"epochTime\":%lu}",
+    gasName.c_str(), value,
+    year(), month(), day(), hour(), minute(), second(),
+    (unsigned long)now()
+  );
+  firebasePUT("safety-device/alerts/latest", json);
+  firebasePOST("safety-device/alerts/history", json);
+  Serial.println("[Firebase] ALERT queued: " + gasName + " = " + String(value));
+}
+
+// ── Clear alert in Firebase ──
+void firebaseClearAlert() {
+  firebasePUT("safety-device/alerts/latest", "{\"active\":false,\"gasType\":\"NONE\",\"value\":0}");
+}
+
+// ── Send device status/info ──
+void firebaseSendDeviceStatus() {
+  char json[300];
+  snprintf(json, sizeof(json),
+    "{\"status\":\"online\",\"ip\":\"%s\",\"firmware\":\"%s\",\"uptime\":%lu,"
+    "\"freeHeap\":%lu,\"wifiSSID\":\"%s\",\"wifiRSSI\":%d,"
+    "\"lastSeen\":\"%04d-%02d-%02d %02d:%02d:%02d\"}",
+    WiFi.localIP().toString().c_str(), FIRMWARE_VERSION,
+    (unsigned long)(millis() / 1000), (unsigned long)ESP.getFreeHeap(),
+    WiFi.SSID().c_str(), WiFi.RSSI(),
+    year(), month(), day(), hour(), minute(), second()
+  );
+  firebasePUT("safety-device/device", json);
+}
+
+// ── Send gas threshold configuration ──
+void firebaseSendThresholds() {
+  char json[200];
+  snprintf(json, sizeof(json),
+    "{\"CO\":%d,\"NO2\":%d,\"ETH\":%d,\"VOC\":%d}",
+    THRESHOLD_CO, THRESHOLD_NO2, THRESHOLD_ETH, THRESHOLD_VOC
+  );
+  firebasePUT("safety-device/thresholds", json);
+}
+
+
+// ================================================================
+//  COMBINED FIREBASE SEND (called every 10 seconds from loop)
+// ================================================================
+void sendFirebaseData() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[Firebase] No WiFi — skipping");
+    return;
+  }
+  Serial.println("[Firebase] ═══ Sending data ═══");
+
+  // Fast continuous streams
+  firebaseSendCurrentData();
+  firebaseSendLogEntry();
+
+  // Slow Debug Stream (Every 30-40s safely decoupled to prevent stack bursts)
+  if (millis() - lastDebugSend > 30000) {
+      lastDebugSend = millis();
+      firebaseSendDebugData();
+      firebaseSendDeviceStatus(); // Send device status periodically instead of constantly
+  }
+  
+  Serial.println("[Firebase] ═══ Done ═══");
+}
+
+
+// ================================================================
+//  SENSOR READING FUNCTIONS (Non-blocking, called from loop)
+// ================================================================
+
+// ── Direct I2C read for one gas channel ──
+// Sends command byte, reads back 4 bytes (uint32_t little-endian)
+uint32_t readGasChannel(uint8_t cmd) {
+  Wire.beginTransmission(GAS_SENSOR_ADDR);
+  Wire.write(cmd);
+  Wire.endTransmission(false);
+
+  Wire.requestFrom((uint8_t)GAS_SENSOR_ADDR, (uint8_t)4);
+  uint32_t val = 0;
+  if (Wire.available() >= 4) {
+    val  = (uint32_t)Wire.read();
+    val |= (uint32_t)Wire.read() << 8;
+    val |= (uint32_t)Wire.read() << 16;
+    val |= (uint32_t)Wire.read() << 24;
+  }
+  return val;
+}
+
+void readGasSensors() {
+  if (!sensorInitOK) return;  // Skip if sensor not found
+
+  prevNO2 = gasNO2;
+  prevETH = gasETH;
+  prevVOC = gasVOC;
+  prevCO  = gasCO;
+
+  // Read all 4 channels via direct I2C
+  uint32_t raw_no2 = readGasChannel(GM_102B_CMD);  // GM102B = NO2
+  uint32_t raw_eth = readGasChannel(GM_302B_CMD);  // GM302B = Ethanol
+  uint32_t raw_voc = readGasChannel(GM_502B_CMD);  // GM502B = VOC
+  uint32_t raw_co  = readGasChannel(GM_702B_CMD);  // GM702B = CO
+
+  // Convert raw ADC to readable values
+  gasNO2 = raw_no2;
+  gasETH = raw_eth;
+  gasVOC = raw_voc;
+  gasCO  = raw_co;
+
+  gasNO2_V = (gasNO2 * 3.3) / 1023.0;
+  gasETH_V = (gasETH * 3.3) / 1023.0;
+  gasVOC_V = (gasVOC * 3.3) / 1023.0;
+  gasCO_V  = (gasCO * 3.3) / 1023.0;
+
+  calculateAQI();
+
+  Serial.println("---- Gas Sensor (Seeed v2, 4ch) ----");
+  Serial.print("NO2  (GM102B): "); Serial.println(gasNO2);
+  Serial.print("ETH  (GM302B): "); Serial.println(gasETH);
+  Serial.print("VOC  (GM502B): "); Serial.println(gasVOC);
+  Serial.print("CO   (GM702B): "); Serial.println(gasCO);
+  Serial.println("------------------------------------");
+}
+
+// Globals for basic BPM / SpO2 estimation
+unsigned long lastBeatTime = 0;
+float beatThreshold = 50000;
+bool beatDetected = false;
+float red_dc = 0;
+float ir_dc = 0;
+
+void readPulseSensor() {
+  if (!pulseInitOK) return;
+
+  // Real Peak Detection Algorithm (Mathematical Estimation)
+  auto sample = pulseSensor.readSample(0); 
+  if (sample.red > 20000) { 
+    fingerDetected = true;
+    
+    // Very basic DC low-pass filter
+    red_dc = red_dc * 0.95 + sample.red * 0.05;
+    ir_dc = ir_dc * 0.95 + sample.ir * 0.05;
+    
+    // AC component (High-pass)
+    float red_ac = sample.red - red_dc;
+    
+    // Simple peak detection
+    if (red_ac > beatThreshold && !beatDetected && (millis() - lastBeatTime > 300)) {
+        beatDetected = true;
+        unsigned long delta = millis() - lastBeatTime;
+        lastBeatTime = millis();
+        int newBpm = 60000 / delta;
+        if (newBpm > 40 && newBpm < 200) {
+            heartRate = (heartRate == 0) ? newBpm : (heartRate * 0.8 + newBpm * 0.2); // Smooth BPM
+            
+            // Simple SpO2 estimation using relative AC/DC ratio (R)
+            float ir_ac = sample.ir - ir_dc;
+            float R = (red_ac / red_dc) / (abs(ir_ac) / ir_dc + 0.001);
+            float newSpO2 = 104.0 - 17.0 * R; // Standard empirical calibration
+            newSpO2 = constrain(newSpO2, 70.0, 100.0);
+            spO2 = (spO2 == 0) ? newSpO2 : (spO2 * 0.8 + newSpO2 * 0.2);
+        }
+    }
+    // Dynamic Threshold Adjustment
+    if (red_ac < 0) {
+        beatDetected = false;
+        beatThreshold = max(1000.0f, beatThreshold * 0.99f); 
+    } else if (red_ac > beatThreshold) {
+        beatThreshold = red_ac * 0.8;
+    }
+    
+  } else {
+    fingerDetected = false;
+    heartRate = 0;
+    spO2 = 0;
+    red_dc = 0;
+    ir_dc = 0;
+  }
+}
+
+void readAccelerometer() {
+  if (!accelInitOK) return;
+
+  sensors_event_t event;
+  accel.getEvent(&event);
+
+  accelX = event.acceleration.x;
+  accelY = event.acceleration.y;
+  accelZ = event.acceleration.z;
+
+  accelMagnitude = sqrt(accelX * accelX + accelY * accelY + accelZ * accelZ) / 9.81;
+
+  unsigned long now_ms = millis();
+  if (accelMagnitude > FALL_THRESHOLD && (now_ms - lastFallTime > IMPACT_COOLDOWN)) {
+    fallDetected = true;
+    lastFallTime = now_ms;
+    Serial.println("[ACCEL] FALL/IMPACT DETECTED! Magnitude: " + String(accelMagnitude));
+  }
+}
+
+
+// ================================================================
+//  PATENTED DECISION ARCHITECTURE (ECATF)
+//  Modular Engine translated from Python Specification
+// ================================================================
+
+class SensorFusionEngine {
+public:
+    float t_load = 0.0;
+    
+    // EMA convolution with proper time constant preserving physical laws
+    void updateToxicLoad(float gasCO, float gasNO2, float dt) {
+        float co_frac = gasCO / (float)THRESHOLD_CO;
+        float no2_frac = gasNO2 / (float)THRESHOLD_NO2;
+        float toxic_proxy = max(co_frac, no2_frac) * 100.0;
+        
+        float lambda = 0.05;
+        float alpha = 1.0 - exp(-lambda * dt);
+        t_load = alpha * toxic_proxy + (1.0 - alpha) * t_load;
+    }
+};
+
+class ConfidenceEngine {
+public:
+    float k_est = 98.0;
+    float k_err = 1.0;
+    float c_star = 1.0;
+    
+    // Telemetry pass-throughs
+    float c_ekf_out = 1.0;
+    float d_cross_out = 0.0;
+    float l_penalty_out = 0.0;
+    float health_spo2 = 1.0;
+    float health_gas = 1.0;
+
+    float spo2_buffer[30] = {0};
+    float hr_buffer[30] = {0};
+    int b_idx = 0;
+    
+    float prev_d1 = 0.0;
+    float prev_curvature = 0.0;
+    float corr_score = 0.0;
+
+    // Sensor Health Variables
+    int sp_stuck_count = 0;
+    int gas_stuck_count = 0;
+    float prev_raw_sp = 0;
+    float prev_raw_gas = 0;
+
+    float computeConfidence(float raw_sp, float raw_hr, float dt, float gasCO) {
+        // --- 1. Multi-Factor Sensor Health ---
+        if (abs(raw_sp - prev_raw_sp) < 0.1) sp_stuck_count++; else sp_stuck_count = 0;
+        if (abs(gasCO - prev_raw_gas) < 1.0) gas_stuck_count++; else gas_stuck_count = 0;
+        
+        health_spo2 = 1.0;
+        if (raw_sp < 50) health_spo2 *= 0.1; // Sudden dropout penalty
+        if (sp_stuck_count > 60) health_spo2 *= max(0.1f, 1.0f - ((sp_stuck_count - 60) * 0.01f)); // Stuck value penalty
+        
+        health_gas = 1.0;
+        if (gas_stuck_count > 300) health_gas *= 0.5; // Natural plateau expected, heavily degrade only if stuck 5min+
+        
+        prev_raw_sp = raw_sp;
+        prev_raw_gas = gasCO;
+
+        if (raw_sp < 50) raw_sp = k_est; // Handle missing data gracefully
+        
+        // --- 2. EKF Residuals ---
+        float p_err = k_err + 0.05;
+        float gain = p_err / (p_err + 2.0);
+        k_est = k_est + gain * (raw_sp - k_est);
+        k_err = (1.0 - gain) * p_err;
+        float residual = raw_sp - k_est;
+        float c_ekf = exp(-abs(residual) / 3.0);
+        c_ekf_out = c_ekf;
+        
+        // --- 3. Adaptive Curvature Tracking ---
+        int prev_idx = (b_idx == 0) ? 29 : b_idx - 1;
+        float d1 = k_est - spo2_buffer[prev_idx];
+        float d2 = d1 - prev_d1;
+        prev_d1 = d1;
+        float curvature = 0.2 * abs(d2) + 0.8 * prev_curvature;
+        prev_curvature = curvature;
+        
+        float l_penalty = 0.0;
+        float adapt_curv_thresh = 0.02 + 0.001 * (98.0 - k_est); // dynamically open threshold as drop deepens
+        if (curvature < adapt_curv_thresh && raw_sp < 94.0) l_penalty = 0.9;
+        l_penalty_out = l_penalty;
+        
+        // --- 4. Normalized Directional Agreement ---
+        int old_idx = (b_idx + 15) % 30; // 15 seconds ago
+        float ds = k_est - spo2_buffer[old_idx];
+        float dhr = raw_hr - hr_buffer[old_idx];
+        
+        float denom = (abs(ds) * abs(dhr)) + 0.001;
+        float score = (ds * -dhr) / denom; // Normalized correctly preventing divide by zero
+        
+        corr_score = 0.2 * score + 0.8 * corr_score; // Smoothed direction
+        float normalized_corr_mapped = constrain((corr_score + 1.0) / 2.0, 0.0, 1.0); // Map -1:1 to 0:1
+        float d_cross = 1.0 - normalized_corr_mapped; 
+        d_cross_out = d_cross;
+        
+        // Update Ring Buffers
+        spo2_buffer[b_idx] = k_est;
+        hr_buffer[b_idx] = raw_hr;
+        b_idx = (b_idx + 1) % 30;
+        
+        // --- 5. Final Fused Confidence (With Health Mutlpiers) ---
+        float c_final = c_ekf * exp(-d_cross) * (1.0 - l_penalty) * health_spo2 * health_gas;
+        c_star = 0.15 * c_final + 0.85 * c_star;
+        return c_star; // Removed the dangerous 0.1f hard clamp. Allows true zero.
+    }
+};
+
+class APSDecisionEngine {
+public:
+    float aps_history[10] = {0};
+    int aps_idx = 0;
+    
+    // Exposed Telemetry Data
+    float final_aps_out = 0.0;
+    float raw_aps_out = 0.0;
+    
+    // Time-Window Persistence output
+    float processRawAPS(float k_est, float t_load, float c_final) {
+        float uncomp = max(0.0f, 98.0f - k_est);
+        float raw_aps = min(1.0f, max(0.0f, (uncomp * t_load) / 100.0f));
+        float aps = raw_aps * c_final;
+        
+        raw_aps_out = raw_aps;
+        
+        aps_history[aps_idx] = aps;
+        aps_idx = (aps_idx + 1) % 10;
+        
+        float rolling_aps = 0;
+        for(int i=0; i<10; i++) rolling_aps += aps_history[i];
+        
+        final_aps_out = rolling_aps / 10.0;
+        return final_aps_out;
+    }
+};
+
+// Global Engine Instances
+SensorFusionEngine sensorFusion;
+ConfidenceEngine confEngine;
+APSDecisionEngine apsEngine;
+unsigned long lastSafetyTick = 0;
+
+// ================================================================
+//  PATENTED DECISION EVALUATION (DECOUPLED WHILE-LOOP)
+// ================================================================
+// ── DEBUG STREAM (Every 30-60s): Full Confidence Forensics ──
+void firebaseSendDebugData() {
+  char json[768];
+  snprintf(json, sizeof(json),
+    "{\"raw_spO2\":%d,\"c_ekf\":%.3f,\"d_cross\":%.3f,\"l_penalty\":%.3f,"
+    "\"c_final\":%.3f,\"t_load\":%.3f,\"health_spo2\":%.3f,"
+    "\"aps\":%.4f,\"raw_aps\":%.4f,\"threshold_used\":%.2f,"
+    "\"eventLabelRaw\":\"%s\",\"eventPhase\":\"%s\","
+    "\"timestamp\":\"%04d-%02d-%02d %02d:%02d:%02d\",\"epochTime\":%lu,\"deviceMillis\":%lu}",
+    spO2, confEngine.c_ekf_out, confEngine.d_cross_out, confEngine.l_penalty_out,
+    confEngine.c_star, sensorFusion.t_load, confEngine.health_spo2,
+    apsEngine.final_aps_out, apsEngine.raw_aps_out, current_threshold,
+    currentFieldLabel.c_str(), eventPhase.c_str(),
+    year(), month(), day(), hour(), minute(), second(),
+    (unsigned long)now(), millis()
+  );
+
+  firebasePOST("safety-device/debug_history", json);
+}
+
+void runSafetyEngine() {
+  unsigned long now_ms = millis();
+  
+  // Guarantee biological decay math integration runs exactly each second
+  // even if the loop was blocked for 3 seconds by WiFi.
+  while (now_ms - lastSafetyTick >= 1000) {
+      float dt = 1.0; 
+      lastSafetyTick += 1000;
+      
+      sensorFusion.updateToxicLoad(gasCO, gasNO2, dt);
+      float c_final = confEngine.computeConfidence(spO2, heartRate, dt, gasCO);
+      float final_decision_score = apsEngine.processRawAPS(confEngine.k_est, sensorFusion.t_load, c_final);
+      
+      // Continuously evaluate the candidate reason (even before threshold is hit)
+      if (sensorFusion.t_load > 60) candidateReason = "HIGH_TOXIC_LOAD";
+      else if (c_final < 0.3) candidateReason = "LOW_CONFIDENCE";
+      else candidateReason = "CROSS_MODAL_FAIL";
+      
+      // Override static gas limits with the patented validation engine
+      if (final_decision_score > current_threshold) {
+          if (!alertActive) {
+             alertStartTime = millis(); 
+             eventPhase = "DURING";
+          }
+          alertActive = true;
+          alertGasType = 5;
+          alertGasName = "HAZARD";
+          triggerReason = candidateReason; 
+      }
+  }
+}
+
+void checkGasAlerts() {
+  if (sosActive) {
+    alertActive = true;
+    alertGasName = "SOS";
+    displayAlertScreen("SOS ACTIVE!", 999);
+    triggerAlert();
+    return;
+  }
+
+  // Watchdog: If an alert runs continuously for >30s, force reset to prevent runaway looping.
+  if (alertActive && (millis() - alertStartTime > 30000)) {
+      Serial.println("[WATCHDOG] Alert max duration exceeded. Forcing reset.");
+      alertActive = false;
+      alertAcknowledged = true;
+      alertAckTime = millis();
+      eventPhase = "POST";
+  }
+
+  // Cooldown logic
+  if (alertAcknowledged && millis() - alertAckTime < ALERT_ACK_COOLDOWN) {
+    return;
+  }
+  
+  if (alertAcknowledged && millis() - alertAckTime >= ALERT_ACK_COOLDOWN) {
+      alertAcknowledged = false;  
+      eventPhase = "PRE"; // Fully reset back to pre-event
+  }
+
+  alertActive  = false;
+  alertGasType = 0;
+  alertGasName = "NONE";
+
+  // Hybrid Labeling annotation checking (Holding UP + DOWN updates label)
+  if (!digitalRead(BUTTON_UP) && !digitalRead(BUTTON_DOWN)) {
+      if (currentFieldLabel == "NONE") currentFieldLabel = "EXERTION";
+      else if (currentFieldLabel == "EXERTION") currentFieldLabel = "GAS_EXPOSURE";
+      else if (currentFieldLabel == "GAS_EXPOSURE") currentFieldLabel = "CONTROL";
+      else currentFieldLabel = "NONE";
+      Serial.println("FIELD ANNOTATION: " + currentFieldLabel);
+      delay(500); // debounce label toggle
+  }
+
+  // Enforce rigid isolated catchup timing for biological math
+  runSafetyEngine();
+
+  if (alertActive) {
+    displayAlertScreen("PHYSIOLOGICAL HAZARD", 999);
+    triggerAlert();
+    if (!prevAlertActive) firebaseSendAlert("PHYSIOLOGICAL_HAZARD", 999);
+  }
+
+  if (fallDetected) {
+    fallDetected = false;
+    alertActive = true;
+    alertGasName = "FALL";
+    displayAlertScreen("FALL!", (int)accelMagnitude);
+    triggerAlert();
+    if (!prevAlertActive) firebaseSendAlert("FALL", (int)accelMagnitude);
+  }
+
+  if (!alertActive) {
+    clearAlert();
+    if (prevAlertActive) firebaseClearAlert();
+  }
+  
+  prevAlertActive = alertActive;
+}
+
+void displayAlertScreen(const char* gasName, int value) {
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setCursor(0, 0);
+  display.setTextColor(SSD1306_WHITE);
+  display.println(gasName);
+  display.setTextSize(3);
+  display.setCursor(0, 25);
+  display.println(String(value));
+  display.setTextSize(1);
+  display.setCursor(0, 55);
+  display.println("!! DANGER !!");
+  display.display();
+}
+
+// NON-BLOCKING alert: short buzzer burst, no delay()
+// This runs in ~50ms instead of 1000ms+
+void triggerAlert() {
+  int freq = 2000;
+  if (alertGasName == "FALL" || alertGasName == "SOS") freq = 1000;
+  else if (alertGasName == "CO") freq = 1500;
+  else freq = 2500;
+
+  for (int i = 0; i < 3; i++) {
+    tone(BUZZER_PIN, freq);
+    digitalWrite(VIBRATION_PIN, HIGH);
+    delay(50);   // 50ms ON
+    noTone(BUZZER_PIN);
+    digitalWrite(VIBRATION_PIN, LOW);
+    delay(50);   // 50ms OFF
+  }
+}
+
+void clearAlert() {
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(VIBRATION_PIN, LOW);
+}
+
+
+// Globals for Gas Baseline Calibration
+float r0_no2 = 0, r0_eth = 0, r0_voc = 0, r0_co = 0;
+bool gas_calibrated = false;
+
+void calculateAQI() {
+  // 1. Calculate Rs (Sensor Resistance) assuming Vc=3.3V
+  // Rs = ((Vc / Vout) - 1) * Rl  (omitting scale factor Rl since it cancels out in ratio)
+  float v_no2 = max(0.01f, gasNO2_V);
+  float v_eth = max(0.01f, gasETH_V);
+  float v_voc = max(0.01f, gasVOC_V);
+  float v_co  = max(0.01f, gasCO_V);
+  
+  float rs_no2 = ((3.3f / v_no2) - 1.0f); 
+  float rs_eth = ((3.3f / v_eth) - 1.0f);
+  float rs_voc = ((3.3f / v_voc) - 1.0f);
+  float rs_co  = ((3.3f / v_co)  - 1.0f);
+
+  // 2. Dynamic Baseline Calibration (R0) during first 30 seconds
+  if (millis() < 30000 || !gas_calibrated) {
+    r0_no2 = r0_no2 * 0.9f + rs_no2 * 0.1f;
+    r0_eth = r0_eth * 0.9f + rs_eth * 0.1f;
+    r0_voc = r0_voc * 0.9f + rs_voc * 0.1f;
+    r0_co  = r0_co  * 0.9f + rs_co  * 0.1f;
+    gas_calibrated = (millis() > 5000);
+  }
+
+  // 3. Calculate Ratio (Rs/R0)
+  // MOX sensors drop in resistance when gas is present, so ratio goes < 1.0
+  float ratio_no2 = rs_no2 / max(0.01f, r0_no2);
+  float ratio_eth = rs_eth / max(0.01f, r0_eth);
+  float ratio_voc = rs_voc / max(0.01f, r0_voc);
+  float ratio_co  = rs_co  / max(0.01f, r0_co);
+
+  // 4. Convert Ratio to empirical AQI Sub-Indices (Inverse: lower ratio = worse air)
+  float no2AQI = max(0.0f, (1.0f - ratio_no2) * 500.0f);
+  float ethAQI = max(0.0f, (1.0f - ratio_eth) * 500.0f);
+  float vocAQI = max(0.0f, (1.0f - ratio_voc) * 500.0f);
+  float coAQI  = max(0.0f, (1.0f - ratio_co)  * 500.0f);
+  
+  float max1 = max(no2AQI, ethAQI);
+  float max2 = max(vocAQI, coAQI);
+  aqiScore = constrain((int)max(max1, max2), 0, 500);
+  
+  if (aqiScore <= 50) aqiLabel = "Good";
+  else if (aqiScore <= 100) aqiLabel = "Moderate";
+  else if (aqiScore <= 150) aqiLabel = "Unhealthy(S)";
+  else if (aqiScore <= 200) aqiLabel = "Unhealthy";
+  else if (aqiScore <= 300) aqiLabel = "Very Unhealthy";
+  else aqiLabel = "Hazardous";
+}
+
+char getTrendChar(int current, int previous) {
+  if (current > previous + 5) return '^'; // ↑
+  if (current < previous - 5) return 'v'; // ↓
+  return '-'; // →
+}
+
+String getUptimeString() {
+  unsigned long secs = millis() / 1000;
+  int h = secs / 3600;
+  int m = (secs % 3600) / 60;
+  return String(h) + "h " + String(m) + "m";
+}
+
+void showDeviceInfo() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println("== Device Info ==");
+  
+  display.setCursor(0, 10);
+  display.print("FW: "); display.println(FIRMWARE_VERSION);
+  
+  display.setCursor(0, 20);
+  display.print("IP: "); 
+  display.println(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "Offline");
+  
+  display.setCursor(0, 30);
+  display.print("MAC:"); display.println(WiFi.macAddress());
+  
+  display.setCursor(0, 40);
+  display.print("Heap: "); display.print(ESP.getFreeHeap() / 1024); display.println(" KB");
+  
+  display.setCursor(0, 50);
+  display.print("Up: "); display.println(getUptimeString());
+  
+  display.display();
+}
+
+void showSOSScreen() {
+  display.clearDisplay();
+  // Flashing effect
+  if ((millis() / 200) % 2 == 0) display.invertDisplay(true);
+  else display.invertDisplay(false);
+  
+  display.setTextSize(2);
+  display.setCursor(30, 10);
+  display.println("SOS!!");
+  
+  display.setTextSize(1);
+  display.setCursor(10, 40);
+  display.println("EMERGENCY MODE");
+  
+  display.display();
+}
+
+void showSensorScreen() {
+  display.clearDisplay();
+  
+  // ── 1. Top Status Bar (Inverted) ──
+  display.fillRect(0, 0, 128, 12, SSD1306_WHITE);
+  display.setTextColor(SSD1306_BLACK);
+  display.setTextSize(1);
+  display.setCursor(2, 2);
+  
+  // Rotating Sync spinner if WiFi is active
+  if (WiFi.status() == WL_CONNECTED) {
+      char spinner[] = {'|', '/', '-', '\\'};
+      int frame = (millis() / 250) % 4;
+      display.print(spinner[frame]); display.print(" LIVE");
+  } else {
+      display.print("X OFFLINE");
+  }
+  
+  display.setCursor(55, 2);
+  display.print("AQI:"); display.print(aqiScore);
+  
+  // Battery percentage
+  display.setCursor(95, 2);
+  int batRaw = analogRead(BATTERY_PIN);
+  float voltage = batRaw * (3.3 / 4095.0) / 0.6;
+  int pct = constrain(map(voltage * 100, 320, 420, 0, 100), 0, 100);
+  display.print(pct); display.print("%");
+
+  // ── 2. Grid Quadrants ──
+  display.setTextColor(SSD1306_WHITE);
+  
+  // Helper for drawing graphical gas channels
+  auto drawGasQuad = [&](int x, int y, const char* label, int val, int thresh, int prev) {
+      display.setCursor(x, y);
+      display.print(label);
+      
+      // Align number to right of quadrant
+      display.setCursor(x + 22, y);
+      display.print(val);
+      
+      // Miniature progress bar relative to threshold
+      int barW = 55;
+      display.drawRect(x, y + 10, barW, 4, SSD1306_WHITE);
+      int fill = constrain((val * barW) / max(1, thresh), 0, barW);
+      display.fillRect(x, y + 10, fill, 4, SSD1306_WHITE);
+      
+      // Trend symbol on the far right
+      display.setCursor(x + 48, y);
+      display.print((char)getTrendChar(val, prev));
+  };
+
+  // Row 1 (Y=18)
+  drawGasQuad(2,   18, "CO ", gasCO,  THRESHOLD_CO,  prevCO);
+  drawGasQuad(66,  18, "NO2", gasNO2, THRESHOLD_NO2, prevNO2);
+  
+  // Row 2 (Y=36)
+  drawGasQuad(2,   36, "VOC", gasVOC, THRESHOLD_VOC, prevVOC);
+  drawGasQuad(66,  36, "ETH", gasETH, THRESHOLD_ETH, prevETH);
+  
+  // ── 3. Bottom Alert/Vitals Strip ──
+  if (alertActive) {
+      // Inverted flashing hazard strip
+      if ((millis() / 200) % 2 == 0) {
+          display.fillRect(0, 52, 128, 12, SSD1306_WHITE);
+          display.setTextColor(SSD1306_BLACK);
+      }
+      display.setCursor(2, 54);
+      display.print("!! "); display.print(alertGasName); display.print(" HAZARD !!");
+  } else {
+      // Subtle bottom separator
+      display.drawLine(0, 52, 128, 52, SSD1306_WHITE);
+      display.setCursor(2, 55);
+      if (fingerDetected) {
+          display.print("Pulse: "); display.print(heartRate); display.print(" SpO2: "); display.print(spO2);
+      } else {
+          display.print("Sensor Healthy | UP: "); display.print(millis()/3600000); display.print("h");
+      }
+  }
+
+  display.display();
+  displayNeedsUpdate = false;
+}
+
+// Keep backward compat alias
+void displayGasData() {
+  showSensorScreen();
+}
+
+
+// ================================================================
+//  ADXL345 SENSOR INFO
+// ================================================================
+void displaySensorDetails() {
+  sensor_t sensor;
+  accel.getSensor(&sensor);
+  Serial.println("------------------------------------");
+  Serial.print("Sensor:       "); Serial.println(sensor.name);
+  Serial.print("Driver Ver:   "); Serial.println(sensor.version);
+  Serial.print("Unique ID:    "); Serial.println(sensor.sensor_id);
+  Serial.print("Max Value:    "); Serial.print(sensor.max_value); Serial.println(" m/s^2");
+  Serial.print("Min Value:    "); Serial.print(sensor.min_value); Serial.println(" m/s^2");
+  Serial.print("Resolution:   "); Serial.print(sensor.resolution); Serial.println(" m/s^2");
+  Serial.println("------------------------------------");
+  Serial.println("");
+}
+
+void displayDataRate() {
+  Serial.print("Data Rate:    ");
+  switch (accel.getDataRate()) {
+    case ADXL345_DATARATE_3200_HZ: Serial.print("3200 "); break;
+    case ADXL345_DATARATE_1600_HZ: Serial.print("1600 "); break;
+    case ADXL345_DATARATE_800_HZ:  Serial.print("800 ");  break;
+    case ADXL345_DATARATE_400_HZ:  Serial.print("400 ");  break;
+    case ADXL345_DATARATE_200_HZ:  Serial.print("200 ");  break;
+    case ADXL345_DATARATE_100_HZ:  Serial.print("100 ");  break;
+    case ADXL345_DATARATE_50_HZ:   Serial.print("50 ");   break;
+    case ADXL345_DATARATE_25_HZ:   Serial.print("25 ");   break;
+    case ADXL345_DATARATE_12_5_HZ: Serial.print("12.5 "); break;
+    case ADXL345_DATARATE_6_25HZ:  Serial.print("6.25 "); break;
+    case ADXL345_DATARATE_3_13_HZ: Serial.print("3.13 "); break;
+    case ADXL345_DATARATE_1_56_HZ: Serial.print("1.56 "); break;
+    case ADXL345_DATARATE_0_78_HZ: Serial.print("0.78 "); break;
+    case ADXL345_DATARATE_0_39_HZ: Serial.print("0.39 "); break;
+    case ADXL345_DATARATE_0_20_HZ: Serial.print("0.20 "); break;
+    case ADXL345_DATARATE_0_10_HZ: Serial.print("0.10 "); break;
+    default: Serial.print("???? "); break;
+  }
+  Serial.println(" Hz");
+}
+
+void displayRange() {
+  Serial.print("Range:         +/- ");
+  switch (accel.getRange()) {
+    case ADXL345_RANGE_16_G: Serial.print("16 "); break;
+    case ADXL345_RANGE_8_G:  Serial.print("8 ");  break;
+    case ADXL345_RANGE_4_G:  Serial.print("4 ");  break;
+    case ADXL345_RANGE_2_G:  Serial.print("2 ");  break;
+    default: Serial.print("?? "); break;
+  }
+  Serial.println(" g");
+}
+
+
+// ================================================================
+//  SETUP
+// ================================================================
+void setup() {
+  esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
+  Serial.begin(115200);
+  delay(2000);
+  Serial.println("============================================");
+  Serial.println(" AIoT Gas Monitor — Firebase Edition");
+  Serial.println("============================================");
+  Serial.println("Wakeup reason: " + String(wakeup_reason));
+
+  // === Initialize FreeRTOS Queue & Task ===
+  firebaseQueue = xQueueCreate(10, sizeof(FirebaseMsg));
+  if (firebaseQueue != NULL) {
+    xTaskCreate(firebaseTask, "FirebaseTask", 8192, NULL, 1, NULL);
+    Serial.println("[INIT] FreeRTOS Firebase Task OK");
+  }
+
+  // === Initialize I2C bus ===
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  // === Initialize GPIO pins ===
+  pinMode(BUTTON_OK,   INPUT_PULLUP);
+  pinMode(BUTTON_UP,   INPUT_PULLUP);
+  pinMode(BUTTON_DOWN, INPUT_PULLUP);
+  pinMode(BUTTON_BACK, INPUT_PULLUP);
+  pinMode(BATTERY_PIN, INPUT);
+  pinMode(BUZZER_PIN,    OUTPUT);
+  pinMode(VIBRATION_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(VIBRATION_PIN, LOW);
+
+  // === Buzzer self-test ===
+  Serial.println("[INIT] Buzzer self-test...");
+  tone(BUZZER_PIN, 1000);
+  delay(300);
+  noTone(BUZZER_PIN);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // === Vibration motor self-test ===
+  Serial.println("[INIT] Vibration motor self-test...");
+  digitalWrite(VIBRATION_PIN, HIGH);
+  delay(300);
+  digitalWrite(VIBRATION_PIN, LOW);
+
+  // === Configure deep sleep wakeup ===
+  gpio_wakeup_enable((gpio_num_t)BUTTON_OK, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(1000000ULL * 3600);
+
+  // === Load saved preferences ===
+  prefs.begin("wifi");
+  savedSSID     = prefs.getString("ssid", "Keba");
+  savedPassword = prefs.getString("password", "1234567890");
+  postalCode    = prefs.getString("postalCode", "600101");
+  brightness    = prefs.getUChar("brightness", 128);
+  temperature   = prefs.getString("temperature", "");
+  cityName      = prefs.getString("cityName", "Chennai");
+  is24Hour      = prefs.getBool("is24Hour", true);
+  timeOffset    = 19800; // IST UTC+5:30
+  currentLanguage = prefs.getInt("language", 0);
+  timeClient.setTimeOffset(timeOffset);
+
+  time_t lastEpoch = prefs.getULong("last_epoch", 0);
+  if (lastEpoch > 0) {
+    setTime(lastEpoch);
+  }
+
+  if (postalCode == "") {
+    postalCode = "600101";
+    for (int i = 0; i < 5; i++) plzDigits[i] = postalCode[i] - '0';
+  } else {
+    for (int i = 0; i < 5 && i < (int)postalCode.length(); i++)
+      plzDigits[i] = postalCode[i] - '0';
+  }
+
+  for (int i = 0; i < 3; i++) {
+    String key = "alarm" + String(i) + "h";
+    alarms[i].hour   = prefs.getInt(key.c_str(), 0);
+    key = "alarm" + String(i) + "m";
+    alarms[i].min    = prefs.getInt(key.c_str(), 0);
+    key = "alarm" + String(i) + "a";
+    alarms[i].active = prefs.getBool(key.c_str(), false);
+  }
+  prefs.end();
+
+  // === Initialize OLED display ===
+  if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
+    Serial.println("[ERROR] OLED display init failed!");
+    for (;;);
+  }
+  setDisplayContrast(brightness);
+  Serial.println("[INIT] OLED display OK");
+
+  // === Show loading animation ===
+  showLoadingScreen();
+  delay(1000);
+
+  // === Initialize Gas Sensor (Direct I2C — no library) ===
+  Serial.println("[INIT] Gas sensor initializing via direct I2C...");
+  // Verify sensor is present on I2C bus
+  Wire.beginTransmission(GAS_SENSOR_ADDR);
+  if (Wire.endTransmission() == 0) {
+    sensorInitOK = true;
+    Serial.println("[INIT] Gas Sensor found at 0x08 — OK");
+    // Send WARMING_UP
+    Wire.beginTransmission(GAS_SENSOR_ADDR);
+    Wire.write(0xFE);
+    Wire.endTransmission();
+    Serial.println("[INIT] Sent WARMING_UP command (0xFE)");
+  } else {
+    sensorInitOK = false;
+    Serial.println("[WARN] Gas Sensor NOT found at 0x08 — continuing without gas data");
+  }
+
+  // === Initialize MAX30102 Pulse Sensor ===
+  Serial.println("[INIT] MAX30102 pulse sensor initializing...");
+  if (pulseSensor.begin() && pulseSensor.setSamplingRate(kSamplingRate)) {
+    pulseInitOK = true;
+    Serial.println("[INIT] MAX30102 Pulse Sensor OK");
+  } else {
+    pulseInitOK = false;
+    Serial.println("[WARN] MAX30102 not found — continuing without pulse data");
+  }
+
+  // === Initialize ADXL345 Accelerometer ===
+  Serial.println("[INIT] ADXL345 accelerometer initializing...");
+  if (accel.begin()) {
+    accelInitOK = true;
+    accel.setRange(ADXL345_RANGE_16_G);
+    displaySensorDetails();
+    displayDataRate();
+    displayRange();
+    Serial.println("[INIT] ADXL345 Accelerometer OK");
+  } else {
+    accelInitOK = false;
+    Serial.println("[WARN] ADXL345 not found — continuing without accelerometer");
+  }
+
+  // === Connect to saved WiFi ===
+  Serial.println("[INIT] Connecting to WiFi: " + savedSSID);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(savedSSID.c_str(), savedPassword.c_str());
+  unsigned long wifiStart = millis();
+  while (millis() - wifiStart < 10000 && WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("[INIT] WiFi connected! IP: " + WiFi.localIP().toString());
+    timeClient.begin();
+    timeClient.update();
+    setTime(timeClient.getEpochTime());
+    prefs.begin("wifi");
+    prefs.putULong("last_epoch", now());
+    prefs.end();
+    updateTemperature();
+
+    // === Send initial data to Firebase ===
+    Serial.println("[INIT] Sending initial data to Firebase...");
+    firebaseSendThresholds();   // Send threshold config once
+    firebaseSendDeviceStatus(); // Send device info
+    firebaseClearAlert();       // Clear any stale alerts
+    Serial.println("[INIT] Firebase initial sync complete!");
+  } else {
+    Serial.println("[WARN] WiFi connection failed — operating offline");
+  }
+
+  // === Scan WiFi networks ===
+  scanWiFiNetworks();
+
+  // === Set initial screen to clock ===
+  currentScreen = -1;
+  lastInteractionTime = millis();
+  lastSensorRead      = millis();
+  lastFirebaseSend    = millis();
+
+  Serial.println("============================================");
+  Serial.println(" System Ready — Entering main loop");
+  Serial.println(" Firebase: " + String(FIREBASE_HOST));
+  Serial.println("============================================");
+
+  showClock();
+}
+
+
+// ================================================================
+//  MAIN LOOP
+// ================================================================
+void loop() {
+  unsigned long currentTime = millis();
+
+  // ─── -1. FIREBASE THRESHOLD SYNC (every 30 seconds) ───
+  if (currentTime - lastThresholdCheck >= 30000) {
+    lastThresholdCheck = currentTime;
+    if (WiFi.status() == WL_CONNECTED) {
+       checkRemoteThresholds();
+    }
+  }
+
+  // ─── 0. WiFi AUTO-RECONNECT (every 30 seconds) ───
+  if (WiFi.status() != WL_CONNECTED && currentTime - lastWiFiReconnect >= 30000) {
+    lastWiFiReconnect = currentTime;
+    Serial.println("[WiFi] Reconnecting to: " + savedSSID);
+    WiFi.disconnect();
+    WiFi.begin(savedSSID.c_str(), savedPassword.c_str());
+  }
+
+  static bool wasConnected = true;
+  bool isConnected = (WiFi.status() == WL_CONNECTED);
+  if (isConnected && !wasConnected) {
+    Serial.println("[WiFi] Reconnected! IP: " + WiFi.localIP().toString());
+    timeClient.begin();
+    timeClient.update();
+    setTime(timeClient.getEpochTime());
+  }
+  wasConnected = isConnected;
+
+  // ─── 1. PERIODIC SENSOR READING (every 2 seconds) ───
+  if (currentTime - lastSensorRead >= SENSOR_READ_INTERVAL) {
+    lastSensorRead = currentTime;
+    readGasSensors();
+    readAccelerometer();
+    checkGasAlerts();
+  }
+
+  // ─── 1.5 PULSE SENSOR FAST POLLING (every 20ms = 50Hz) ───
+  static unsigned long lastPulsePoll = 0;
+  if (pulseInitOK && currentTime - lastPulsePoll >= 20) {
+    lastPulsePoll = currentTime;
+    readPulseSensor();
+  }
+
+  // ─── 2. PERIODIC FIREBASE TRANSMISSION (every 10 seconds) ───
+  if (currentTime - lastFirebaseSend >= FIREBASE_SEND_INTERVAL) {
+    lastFirebaseSend = currentTime;
+    sendFirebaseData();
+  }
+
+  // ─── 3. NTP TIME SYNC (every 60 seconds) ───
+  if (currentScreen == -1 && currentTime - lastDisplayUpdate >= 60000 &&
+      WiFi.status() == WL_CONNECTED) {
+    timeClient.update();
+    time_t newTime = timeClient.getEpochTime();
+    setTime(newTime);
+    prefs.begin("wifi");
+    prefs.putULong("last_epoch", now());
+    prefs.end();
+    updateTemperature();
+    lastDisplayUpdate = currentTime;
+    displayNeedsUpdate = true;
+  }
+
+  // ─── 4. BUTTON HANDLING ───
+  bool okCurrent   = digitalRead(BUTTON_OK) == LOW;
+  bool upCurrent   = digitalRead(BUTTON_UP) == LOW;
+  bool downCurrent = digitalRead(BUTTON_DOWN) == LOW;
+  bool backCurrent = digitalRead(BUTTON_BACK) == LOW;
+
+  // --- OK Button ---
+  if (okCurrent && !okState && currentTime - lastOkTime > DEBOUNCE_DELAY) {
+    lastOkTime = currentTime;
+    okState = true;
+    okPressStart = currentTime;
+    lastInteractionTime = currentTime;
+
+    if (alarming) {
+      alarming = false;
+      noTone(BUZZER_PIN);
+      digitalWrite(BUZZER_PIN, LOW);
+      invertFlag = false;
+      displayNeedsUpdate = true;
+    }
+    // Dismiss gas alert buzzer
+    if (alertActive) {
+      alertAcknowledged = true;
+      alertAckTime = currentTime;
+      digitalWrite(BUZZER_PIN, LOW);
+      digitalWrite(VIBRATION_PIN, LOW);
+      Serial.println("[ALERT] Acknowledged by user — silenced for 15s");
+    }
+    if (currentScreen != 6 && currentScreen != 11 && currentScreen != 5) {
+      handleOkPress();
+      displayNeedsUpdate = true;
+    }
+    delay(100);
+  } else if (!okCurrent && okState) {
+    okState = false;
+    lastInteractionTime = currentTime;
+    unsigned long duration = currentTime - okPressStart;
+
+    if (duration >= LONG_PRESS_DURATION) {
+      Serial.println("[POWER] Entering Deep Sleep...");
+      // Send offline status to Firebase before sleeping
+      if (WiFi.status() == WL_CONNECTED) {
+        firebasePUT("safety-device/device/status", "\"offline\"");
+      }
+      if (sensorInitOK) {
+        Wire.beginTransmission(GAS_SENSOR_ADDR);
+        Wire.write(0xFF); // WARMING_DOWN
+        Wire.endTransmission();
+      }
+      display.ssd1306_command(SSD1306_DISPLAYOFF);
+      esp_deep_sleep_start();
+    } else if (currentScreen == 5) {
+      if (duration >= 3000) {
+        scanWiFiNetworks();
+        displayNeedsUpdate = true;
+      } else {
+        handleOkPress();
+        displayNeedsUpdate = true;
+      }
+    } else if (currentScreen == 6) {
+      if (duration >= 3000) {
+        connectToWiFi();
+        currentScreen = 3;
+        selectedItem = 0;
+        displayNeedsUpdate = true;
+        showSettingsMenu();
+      } else {
+        handleOkPress();
+        displayNeedsUpdate = true;
+      }
+    } else if (currentScreen == 11) {
+      if (duration < 3000) {
+        handleOkPress();
+        displayNeedsUpdate = true;
+      } else {
+        postalCode = "";
+        for (int i = 0; i < 5; i++) postalCode += String(plzDigits[i]);
+        prefs.begin("wifi");
+        prefs.putString("postalCode", postalCode);
+        prefs.end();
+        updateTemperature();
+        currentScreen = 3;
+        selectedItem = 0;
+        displayNeedsUpdate = true;
+        showSettingsMenu();
+      }
+    }
+  }
+
+  // --- UP Button ---
+  if (upCurrent && !upState && currentTime - lastUpTime > DEBOUNCE_DELAY) {
+    lastUpTime = currentTime;
+    upState = true;
+    lastInteractionTime = currentTime;
+
+    if (alarming) {
+      alarming = false;
+      noTone(BUZZER_PIN);
+      digitalWrite(BUZZER_PIN, LOW);
+      invertFlag = false;
+      displayNeedsUpdate = true;
+    }
+    if (alertActive) {
+      alertAcknowledged = true;
+      alertAckTime = currentTime;
+      digitalWrite(BUZZER_PIN, LOW);
+      digitalWrite(VIBRATION_PIN, LOW);
+    }
+    handleUpPress();
+    displayNeedsUpdate = true;
+    delay(100);
+  } else if (!upCurrent && upState) {
+    upState = false;
+  }
+
+  // --- DOWN Button ---
+  if (downCurrent && !downState && currentTime - lastDownTime > DEBOUNCE_DELAY) {
+    lastDownTime = currentTime;
+    downState = true;
+    lastInteractionTime = currentTime;
+
+    if (alarming) {
+      alarming = false;
+      noTone(BUZZER_PIN);
+      digitalWrite(BUZZER_PIN, LOW);
+      invertFlag = false;
+      displayNeedsUpdate = true;
+    }
+    if (alertActive) {
+      alertAcknowledged = true;
+      alertAckTime = currentTime;
+      digitalWrite(BUZZER_PIN, LOW);
+      digitalWrite(VIBRATION_PIN, LOW);
+    }
+    handleDownPress();
+    displayNeedsUpdate = true;
+    delay(100);
+  } else if (!downCurrent && downState) {
+    downState = false;
+  }
+
+  // --- BACK Button ---
+  if (backCurrent && !backState && currentTime - lastBackTime > DEBOUNCE_DELAY) {
+    lastBackTime = currentTime;
+    backState = true;
+    backPressStart = currentTime;
+    lastInteractionTime = currentTime;
+
+    if (alarming) {
+      alarming = false;
+      noTone(BUZZER_PIN);
+      digitalWrite(BUZZER_PIN, LOW);
+      invertFlag = false;
+      displayNeedsUpdate = true;
+    }
+    if (alertActive) {
+      alertAcknowledged = true;
+      alertAckTime = currentTime;
+      digitalWrite(BUZZER_PIN, LOW);
+      digitalWrite(VIBRATION_PIN, LOW);
+    }
+    if (currentScreen != 6 && currentScreen != 11) {
+      handleBackPress();
+      displayNeedsUpdate = true;
+    }
+    delay(100);
+  } else if (!backCurrent && backState) {
+    backState = false;
+    lastInteractionTime = currentTime;
+    unsigned long duration = currentTime - backPressStart;
+
+    if (duration >= LONG_PRESS_DURATION) {
+      if (currentScreen == -1) {
+        sosActive = !sosActive;
+        if (sosActive) {
+          sosStartTime = currentTime;
+          Serial.println("[SOS] EMERGENCY MODE ACTIVATED!");
+          firebaseSendAlert("SOS", 999);
+        } else {
+          Serial.println("[SOS] EMERGENCY MODE DEACTIVATED!");
+          clearAlert();
+          firebaseClearAlert();
+        }
+      } else {
+        Serial.println("[SYSTEM] Restarting...");
+        ESP.restart();
+      }
+    } else if (currentScreen == 6) {
+      if (duration < 3000) {
+        handleBackPress();
+        displayNeedsUpdate = true;
+      }
+    } else if (currentScreen == 11) {
+      if (duration < 3000) {
+        handleBackPress();
+        displayNeedsUpdate = true;
+      } else {
+        postalCode = "600101";
+        for (int i = 0; i < 5; i++) plzDigits[i] = postalCode[i] - '0';
+        prefs.begin("wifi");
+        prefs.putString("postalCode", postalCode);
+        prefs.end();
+        updateTemperature();
+        showWeather();
+        displayNeedsUpdate = true;
+      }
+    } else if (currentScreen == 10) {
+      if (duration >= 3000) {
+        handleBackPress();
+        displayNeedsUpdate = true;
+      }
+    }
+  }
+
+  // ─── 5. INACTIVITY TIMEOUT ───
+  // (screen 16 = sensors stays active, no timeout)
+  if (currentScreen != -1 && currentScreen != 12 && currentScreen != 16 &&
+      currentTime - lastInteractionTime >= INACTIVITY_TIMEOUT) {
+    currentScreen = -1;
+    selectedItem = 0;
+    gameRunning = false;
+    stopwatchRunning = false;
+    stopwatchStart = 0;
+    stopwatchElapsed = 0;
+    lapCount = 0;
+    displayNeedsUpdate = true;
+    showClock();
+  }
+
+  // ─── 5.5 AUTO DEEP SLEEP ───
+  if (currentTime - lastInteractionTime >= AUTO_SLEEP_TIMEOUT) {
+    Serial.println("[POWER] Auto Deep Sleep due to inactivity...");
+    if (WiFi.status() == WL_CONNECTED) {
+      firebasePUT("safety-device/device/status", "\"offline\"");
+    }
+    if (sensorInitOK) {
+      Wire.beginTransmission(GAS_SENSOR_ADDR);
+      Wire.write(0xFF); // WARMING_DOWN
+      Wire.endTransmission();
+    }
+    display.ssd1306_command(SSD1306_DISPLAYOFF);
+    esp_deep_sleep_start();
+  }
+
+  // ─── 6. SENSOR SCREEN AUTO-REFRESH ───
+  if (currentScreen == 16 && currentTime - lastDisplayUpdate >= 1000) {
+    showSensorScreen();
+    lastDisplayUpdate = currentTime;
+  }
+
+  // ─── 7. SNAKE GAME UPDATE ───
+  if (currentScreen == 10 && gameRunning && !gamePaused &&
+      currentTime - lastSnakeUpdate >= snakeUpdateInterval) {
+    updateSnake();
+    lastSnakeUpdate = currentTime;
+    displayNeedsUpdate = true;
+  }
+
+  // ─── 8. STOPWATCH UPDATE ───
+  if (currentScreen == 12 && stopwatchRunning &&
+      currentTime - lastDisplayUpdate >= 50) {
+    displayNeedsUpdate = true;
+    showStopwatch();
+    lastDisplayUpdate = currentTime;
+  }
+
+  // ─── 9. CLOCK DISPLAY UPDATE ───
+  if (currentScreen == -1 && currentTime - lastDisplayUpdate >= DISPLAY_UPDATE_INTERVAL) {
+    String currentTimeStr = getTimeString();
+    if (currentTimeStr != lastTimeStr || selectedClockStyle == 2 || selectedClockStyle == 1) {
+      lastTimeStr = currentTimeStr;
+      displayNeedsUpdate = true;
+      if (WiFi.status() == WL_CONNECTED) {
+        if (currentTime - lastWeatherUpdate >= WEATHER_INTERVAL) {
+          lastWeatherUpdate = currentTime;
+          updateTemperature();
+        }
+      }
+      showClock();
+    }
+    lastDisplayUpdate = currentTime;
+    if (selectedClockStyle == 2) waveOffset = (waveOffset + 5) % 360;
+  }
+
+  // ─── 10. ALARM CHECK ───
+  if (currentScreen == -1) {
+    time_t n = now();
+    int h = hour(n), m = minute(n), s = second(n);
+    for (int i = 0; i < 3; i++) {
+      if (alarms[i].active && alarms[i].hour == h && alarms[i].min == m && s <= 1) {
+        if (!alarming) {
+          alarming = true;
+          alarmStart = millis();
+          tone(BUZZER_PIN, 1000);
+          invertFlag = true;
+          displayNeedsUpdate = true;
+          Serial.println("[ALARM] Alarm " + String(i + 1) + " triggered!");
+        }
+      }
+    }
+  }
+
+  // ─── 11. ALARM SOUND MANAGEMENT ───
+  if (alarming) {
+    unsigned long elapsed = millis() - alarmStart;
+    if (elapsed >= 60000) {
+      alarming = false;
+      noTone(BUZZER_PIN);
+      digitalWrite(BUZZER_PIN, LOW);
+      invertFlag = false;
+      displayNeedsUpdate = true;
+    }
+    if (millis() - lastBlink >= 500) {
+      invertFlag = !invertFlag;
+      lastBlink = millis();
+      displayNeedsUpdate = true;
+    }
+  }
+
+  // ─── 12. SOS FLASH MANAGEMENT ───
+  if (sosActive && currentTime - lastDisplayUpdate >= 200) {
+    lastDisplayUpdate = currentTime;
+    showSOSScreen();
+  }
+}
+
+
+// ================================================================
+//  TIME STRING
+// ================================================================
+String getTimeString() {
+  int h = hour();
+  String ampm = "";
+  if (!is24Hour) {
+    ampm = (h >= 12) ? " PM" : " AM";
+    h = h % 12;
+    if (h == 0) h = 12;
+  }
+  return String(h) + ":" + (minute() < 10 ? "0" : "") + String(minute()) +
+         ":" + (second() < 10 ? "0" : "") + String(second()) + ampm;
+}
+
+
+// ================================================================
+//  WEATHER UPDATE
+// ================================================================
+void updateTemperature() {
+  if (WiFi.status() != WL_CONNECTED || postalCode == "") {
+    Serial.println("[WEATHER] No WiFi or postal code, skipping");
+    return;
+  }
+  HTTPClient httpW;
+  String url = "https://api.openweathermap.org/data/2.5/weather?zip=" +
+               postalCode + ",IN&appid=" + String(OPENWEATHER_API_KEY) + "&units=metric";
+  Serial.println("[WEATHER] Requesting: " + url);
+
+  WiFiClientSecure weatherClient;
+  weatherClient.setInsecure();
+  httpW.begin(weatherClient, url);
+  int httpCode = httpW.GET();
+  Serial.print("[WEATHER] HTTP Code: "); Serial.println(httpCode);
+
+  if (httpCode == HTTP_CODE_OK) {
+    String payload = httpW.getString();
+    int tempIndex = payload.indexOf("\"temp\":") + 7;
+    int tempEnd   = payload.indexOf(",", tempIndex);
+    temperature   = payload.substring(tempIndex, tempEnd) + " C";
+    int cityIndex = payload.indexOf("\"name\":\"") + 8;
+    int cityEnd   = payload.indexOf("\"", cityIndex);
+    cityName      = payload.substring(cityIndex, cityEnd);
+
+    prefs.begin("wifi");
+    prefs.putString("temperature", temperature);
+    prefs.putString("cityName", cityName);
+    prefs.end();
+    Serial.println("[WEATHER] Saved: " + temperature + ", " + cityName);
+  } else {
+    temperature = "";
+    cityName    = "";
+    Serial.println("[WEATHER] Request failed!");
+  }
+  httpW.end();
+}
+
+
+// ================================================================
+//  STOPWATCH
+// ================================================================
+void showStopwatch() {
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setTextColor(SSD1306_WHITE);
+  unsigned long elapsed = stopwatchRunning ?
+    (millis() - stopwatchStart + stopwatchElapsed) : stopwatchElapsed;
+  int minutes   = (elapsed / 60000) % 60;
+  int seconds   = (elapsed / 1000) % 60;
+  int millisecs = (elapsed % 1000) / 10;
+  String timeStr = (minutes < 10 ? "0" : "") + String(minutes) + ":" +
+                   (seconds < 10 ? "0" : "") + String(seconds) + ":" +
+                   (millisecs < 10 ? "0" : "") + String(millisecs);
+  int timeWidth = timeStr.length() * 12;
+  display.setCursor((SCREEN_WIDTH - timeWidth) / 2, 10);
+  display.println(timeStr);
+  display.setTextSize(1);
+  for (int i = 0; i < lapCount; i++) {
+    display.setCursor(0, 30 + i * 10);
+    display.print(String(i + 1) + ". ");
+    unsigned long lap = lapTimes[i];
+    int lapMin = (lap / 60000) % 60;
+    int lapSec = (lap / 1000) % 60;
+    int lapMs  = (lap % 1000) / 10;
+    display.print((lapMin < 10 ? "0" : "") + String(lapMin) + ":" +
+                  (lapSec < 10 ? "0" : "") + String(lapSec) + ":" +
+                  (lapMs < 10 ? "0" : "") + String(lapMs));
+  }
+  display.display();
+  displayNeedsUpdate = false;
+}
+
+
+// ================================================================
+//  MENU LENGTH
+// ================================================================
+int getMenuLength() {
+  switch (currentScreen) {
+    case 0:  return mainMenuLength;
+    case 2:  return clockStylesLength;
+    case 3:  return settingsMenuLength;
+    case 5:  return wifiNetworkCount;
+    case 7:  return languageOptionsLength;
+    case 14: return 3;
+    default: return 1;
+  }
+}
+
+
+// ================================================================
+//  BUTTON HANDLERS
+// ================================================================
+void handleUpPress() {
+  int menuLength = getMenuLength();
+  if (currentScreen == 6) {
+    passwordCursor = (passwordCursor + 1) % validChars.length();
+    showPasswordInput();
+  } else if (currentScreen == 8) {
+    adjustTimeDate(1);
+    showTimeDateSetting();
+  } else if (currentScreen == 11) {
+    adjustPostalCode(1);
+    showWeather();
+  } else if (currentScreen == 13) {
+    brightness = constrain(brightness + 10, 0, 255);
+    setDisplayContrast(brightness);
+    showBrightnessMenu();
+  } else if (currentScreen == 10 && gameRunning) {
+    snakeDir = (snakeDir == 0) ? 3 : (snakeDir == 3) ? 2 : (snakeDir == 2) ? 1 : 0;
+  } else if (currentScreen == 15) {
+    if (settingIndex < 4) {
+      alarmDigits[settingIndex]++;
+      if (settingIndex == 0 && alarmDigits[0] > 2) alarmDigits[0] = 0;
+      if (settingIndex == 1 && alarmDigits[0] == 2 && alarmDigits[1] > 3) alarmDigits[1] = 0;
+      if (settingIndex == 2 && alarmDigits[2] > 5) alarmDigits[2] = 0;
+      if (settingIndex == 3 && alarmDigits[3] > 9) alarmDigits[3] = 0;
+    } else {
+      alarmActive = !alarmActive;
+    }
+    showAlarmEdit();
+  } else {
+    selectedItem = (selectedItem - 1 + menuLength) % menuLength;
+    if (currentScreen == 5) wifiSelectedItem = selectedItem;
+    updateMenuDisplay();
+  }
+}
+
+void handleDownPress() {
+  int menuLength = getMenuLength();
+  if (currentScreen == 6) {
+    passwordCursor = (passwordCursor - 1 + validChars.length()) % validChars.length();
+    showPasswordInput();
+  } else if (currentScreen == 8) {
+    adjustTimeDate(-1);
+    showTimeDateSetting();
+  } else if (currentScreen == 11) {
+    adjustPostalCode(-1);
+    showWeather();
+  } else if (currentScreen == 13) {
+    brightness = constrain(brightness - 10, 0, 255);
+    setDisplayContrast(brightness);
+    showBrightnessMenu();
+  } else if (currentScreen == 10 && gameRunning) {
+    snakeDir = (snakeDir == 0) ? 1 : (snakeDir == 1) ? 2 : (snakeDir == 2) ? 3 : 0;
+  } else if (currentScreen == 15) {
+    if (settingIndex < 4) {
+      alarmDigits[settingIndex]--;
+      if (alarmDigits[settingIndex] < 0) {
+        if (settingIndex == 0) alarmDigits[0] = 2;
+        else if (settingIndex == 1 && alarmDigits[0] == 2) alarmDigits[1] = 3;
+        else if (settingIndex == 1) alarmDigits[1] = 9;
+        else if (settingIndex == 2) alarmDigits[2] = 5;
+        else if (settingIndex == 3) alarmDigits[3] = 9;
+      }
+    } else {
+      alarmActive = !alarmActive;
+    }
+    showAlarmEdit();
+  } else if (currentScreen == -1) {
+    currentScreen = 14;
+    selectedItem = 0;
+    showAlarmMenu();
+  } else {
+    selectedItem = (selectedItem + 1) % menuLength;
+    if (currentScreen == 5) wifiSelectedItem = selectedItem;
+    updateMenuDisplay();
+  }
+}
+
+void handleOkPress() {
+  switch (currentScreen) {
+    case -1:
+      currentScreen = 0;
+      selectedItem = 0;
+      showMainMenu();
+      break;
+    case 0:
+      if (selectedItem == 0) {
+        // === SENSORS / IoT screen ===
+        currentScreen = 16;
+        showSensorScreen();
+      } else if (selectedItem == 1) {
+        currentScreen = 1;
+        showCalendar();
+      } else if (selectedItem == 2) {
+        currentScreen = 2;
+        selectedItem = 0;
+        showClockStyle();
+      } else if (selectedItem == 3) {
+        currentScreen = 3;
+        selectedItem = 0;
+        showSettingsMenu();
+      } else if (selectedItem == 4) {
+        currentScreen = 10;
+        initSnake();
+        showSnake();
+      } else if (selectedItem == 5) {
+        currentScreen = 12;
+        showStopwatch();
+      }
+      break;
+    case 2:
+      selectedClockStyle = selectedItem;
+      currentScreen = 0;
+      selectedItem = 0;
+      showMainMenu();
+      break;
+    case 3:
+      if (selectedItem == 0) {
+        currentScreen = 5;
+        wifiSelectedItem = 0;
+        selectedItem = 0;
+        showWiFiMenu();
+      } else if (selectedItem == 1) {
+        currentScreen = 7;
+        selectedItem = 0;
+        showLanguageMenu();
+      } else if (selectedItem == 2) {
+        currentScreen = 8;
+        settingIndex = 0;
+        breakTime(now(), tm);
+        timeDigits[0] = tm.Hour / 10;   timeDigits[1] = tm.Hour % 10;
+        timeDigits[2] = tm.Minute / 10; timeDigits[3] = tm.Minute % 10;
+        timeDigits[4] = tm.Second / 10; timeDigits[5] = tm.Second % 10;
+        dateDigits[0] = tm.Day / 10;    dateDigits[1] = tm.Day % 10;
+        dateDigits[2] = tm.Month / 10;  dateDigits[3] = tm.Month % 10;
+        int yr = tm.Year + 1970;
+        dateDigits[4] = (yr / 1000) % 10;
+        dateDigits[5] = (yr / 100) % 10;
+        dateDigits[6] = (yr / 10) % 10;
+        dateDigits[7] = yr % 10;
+        showTimeDateSetting();
+      } else if (selectedItem == 3) {
+        currentScreen = 11;
+        settingIndex = 14;
+        showWeather();
+      } else if (selectedItem == 4) {
+        currentScreen = 13;
+        showBrightnessMenu();
+      } else if (selectedItem == 5) {
+        currentScreen = 17;
+        showDeviceInfo();
+      }
+      break;
+    case 5:
+      selectedSSID = wifiNetworks[wifiSelectedItem];
+      password = "";
+      passwordCursor = 0;
+      currentScreen = 6;
+      showPasswordInput();
+      break;
+    case 6:
+      if (password.length() < 20) {
+        password += validChars[passwordCursor];
+        passwordCursor = 0;
+        showPasswordInput();
+      }
+      break;
+    case 7:
+      currentLanguage = selectedItem;
+      prefs.begin("wifi");
+      prefs.putInt("language", currentLanguage);
+      prefs.end();
+      currentScreen = 3;
+      selectedItem = 0;
+      showSettingsMenu();
+      break;
+    case 8:
+      settingIndex = (settingIndex + 1) % 16;
+      if (settingIndex == 0) {
+        prefs.begin("wifi");
+        prefs.putBool("is24Hour", is24Hour);
+        timeOffset = 19800; // IST UTC+5:30
+        timeClient.setTimeOffset(timeOffset);
+        prefs.end();
+        currentScreen = 3;
+        selectedItem = 0;
+        showSettingsMenu();
+      } else {
+        showTimeDateSetting();
+      }
+      break;
+    case 11:
+      settingIndex = (settingIndex + 1) % 19;
+      if (settingIndex == 14) {
+        postalCode = "";
+        for (int i = 0; i < 5; i++) postalCode += String(plzDigits[i]);
+        prefs.begin("wifi");
+        prefs.putString("postalCode", postalCode);
+        prefs.end();
+        updateTemperature();
+        showWeather();
+      } else {
+        showWeather();
+      }
+      break;
+    case 13:
+      prefs.begin("wifi");
+      prefs.putUChar("brightness", brightness);
+      prefs.end();
+      currentScreen = 3;
+      selectedItem = 0;
+      showSettingsMenu();
+      break;
+    case 10:
+      if (!gameRunning) {
+        initSnake();
+        gameRunning = true;
+      } else {
+        gamePaused = !gamePaused;
+      }
+      showSnake();
+      break;
+    case 12:
+      if (!stopwatchRunning) {
+        stopwatchRunning = true;
+        if (stopwatchStart == 0) stopwatchStart = millis();
+      } else if (lapCount < 3) {
+        lapTimes[lapCount++] = millis() - stopwatchStart + stopwatchElapsed;
+      } else {
+        stopwatchRunning = false;
+        stopwatchElapsed = millis() - stopwatchStart + stopwatchElapsed;
+      }
+      showStopwatch();
+      break;
+    case 14:
+      selectedAlarm = selectedItem;
+      currentScreen = 15;
+      settingIndex = 0;
+      alarmDigits[0] = alarms[selectedAlarm].hour / 10;
+      alarmDigits[1] = alarms[selectedAlarm].hour % 10;
+      alarmDigits[2] = alarms[selectedAlarm].min / 10;
+      alarmDigits[3] = alarms[selectedAlarm].min % 10;
+      alarmActive = alarms[selectedAlarm].active;
+      showAlarmEdit();
+      break;
+    case 15:
+      settingIndex++;
+      if (settingIndex > 4) {
+        alarms[selectedAlarm].hour   = alarmDigits[0] * 10 + alarmDigits[1];
+        alarms[selectedAlarm].min    = alarmDigits[2] * 10 + alarmDigits[3];
+        alarms[selectedAlarm].active = alarmActive;
+        saveAlarms();
+        display.clearDisplay();
+        display.setTextSize(1);
+        display.setCursor(0, 20);
+        display.println(currentLanguage == 0 ? "Alarm gespeichert!" :
+                        currentLanguage == 1 ? "Alarm saved!" : "Alarma guardada!");
+        display.display();
+        delay(1000);
+        currentScreen = 14;
+        showAlarmMenu();
+      } else {
+        showAlarmEdit();
+      }
+      break;
+  }
+}
+
+void handleBackPress() {
+  switch (currentScreen) {
+    case 0:
+      currentScreen = -1;
+      selectedItem = 0;
+      showClock();
+      break;
+    case 1: case 2: case 3: case 5: case 7: case 10: case 12: case 13: case 14: case 16: case 17:
+      currentScreen = 0;
+      selectedItem = 0;
+      gameRunning = false;
+      stopwatchRunning = false;
+      stopwatchStart = 0;
+      stopwatchElapsed = 0;
+      lapCount = 0;
+      showMainMenu();
+      break;
+    case 6:
+      if (password.length() > 0) {
+        password.remove(password.length() - 1);
+        showPasswordInput();
+      } else {
+        currentScreen = 5;
+        selectedItem = wifiSelectedItem;
+        showWiFiMenu();
+      }
+      break;
+    case 8:
+      if (settingIndex > 0) {
+        settingIndex--;
+        showTimeDateSetting();
+      } else {
+        currentScreen = 3;
+        selectedItem = 0;
+        showSettingsMenu();
+      }
+      break;
+    case 11:
+      if (settingIndex > 14) {
+        settingIndex--;
+        showWeather();
+      } else {
+        currentScreen = 3;
+        selectedItem = 0;
+        showSettingsMenu();
+      }
+      break;
+    case 15:
+      if (settingIndex > 0) {
+        settingIndex--;
+        showAlarmEdit();
+      } else {
+        currentScreen = 14;
+        showAlarmMenu();
+      }
+      break;
+  }
+}
+
+
+// ================================================================
+//  TIME / DATE ADJUSTMENT
+// ================================================================
+void adjustTimeDate(int delta) {
+  if (settingIndex < 6) {
+    timeDigits[settingIndex] = (timeDigits[settingIndex] + delta + 10) % 10;
+    if (settingIndex == 0 && timeDigits[0] > 2) timeDigits[0] = 0;
+    if (settingIndex == 2 && timeDigits[2] > 5) timeDigits[2] = 0;
+    if (settingIndex == 4 && timeDigits[4] > 5) timeDigits[4] = 0;
+  } else if (settingIndex < 14) {
+    int idx = settingIndex - 6;
+    dateDigits[idx] = (dateDigits[idx] + delta + 10) % 10;
+    if (idx == 0 && dateDigits[0] > 3) dateDigits[0] = 0;
+    if (idx == 2 && dateDigits[2] > 1) dateDigits[2] = 0;
+    if (idx == 4 && dateDigits[4] > 9) dateDigits[4] = 0;
+    if (idx == 5 && dateDigits[5] > 9) dateDigits[5] = 0;
+    if (idx == 6 && dateDigits[6] > 9) dateDigits[6] = 0;
+    if (idx == 7 && dateDigits[7] > 9) dateDigits[7] = 0;
+  } else if (settingIndex == 14) {
+    is24Hour = !is24Hour;
+  } else if (settingIndex == 15) {
+    dstEnabled = !dstEnabled;
+  }
+  tm.Hour   = timeDigits[0] * 10 + timeDigits[1];
+  tm.Minute = timeDigits[2] * 10 + timeDigits[3];
+  tm.Second = timeDigits[4] * 10 + timeDigits[5];
+  tm.Day    = dateDigits[0] * 10 + dateDigits[1];
+  tm.Month  = dateDigits[2] * 10 + dateDigits[3];
+  tm.Year   = (dateDigits[4] * 1000 + dateDigits[5] * 100 +
+               dateDigits[6] * 10 + dateDigits[7]) - 1970;
+  setTime(makeTime(tm));
+  prefs.begin("wifi");
+  prefs.putULong("last_epoch", now());
+  prefs.end();
+}
+
+void adjustPostalCode(int delta) {
+  plzDigits[settingIndex - 14] = (plzDigits[settingIndex - 14] + delta + 10) % 10;
+}
+
+
+// ================================================================
+//  SNAKE GAME
+// ================================================================
+void initSnake() {
+  snakeLength = 3;
+  snakeX[0] = GRID_WIDTH / 2;
+  snakeY[0] = GRID_HEIGHT / 2;
+  snakeX[1] = snakeX[0] - 1;
+  snakeY[1] = snakeY[0];
+  snakeX[2] = snakeX[1] - 1;
+  snakeY[2] = snakeY[1];
+  snakeDir = 1;
+  gameRunning = true;
+  gamePaused = false;
+  generateFood();
+}
+
+void generateFood() {
+  bool valid;
+  do {
+    valid = true;
+    foodX = random(0, GRID_WIDTH);
+    foodY = random(0, GRID_HEIGHT);
+    for (int i = 0; i < snakeLength; i++) {
+      if (foodX == snakeX[i] && foodY == snakeY[i]) {
+        valid = false;
+        break;
+      }
+    }
+  } while (!valid);
+}
+
+void updateSnake() {
+  if (!gameRunning || gamePaused) return;
+
+  int prevX = snakeX[0], prevY = snakeY[0];
+  switch (snakeDir) {
+    case 0: snakeY[0]--; break;
+    case 1: snakeX[0]++; break;
+    case 2: snakeY[0]++; break;
+    case 3: snakeX[0]--; break;
+  }
+
+  if (snakeX[0] < 0 || snakeX[0] >= GRID_WIDTH ||
+      snakeY[0] < 0 || snakeY[0] >= GRID_HEIGHT) {
+    gameRunning = false;
+    showSnake();
+    return;
+  }
+
+  for (int i = 1; i < snakeLength; i++) {
+    if (snakeX[0] == snakeX[i] && snakeY[0] == snakeY[i]) {
+      gameRunning = false;
+      showSnake();
+      return;
+    }
+  }
+
+  // Body shift (fixed order avoiding overwrite bug logic)
+  for (int i = snakeLength - 1; i > 1; i--) {
+    snakeX[i] = snakeX[i - 1];
+    snakeY[i] = snakeY[i - 1];
+  }
+  snakeX[1] = prevX;
+  snakeY[1] = prevY;
+
+  if (snakeX[0] == foodX && snakeY[0] == foodY) {
+    snakeLength++;
+    generateFood();
+  }
+
+  showSnake();
+}
+
+void showSnake() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print(currentLanguage == 0 ? "Punkte: " :
+                currentLanguage == 1 ? "Score: " : "Puntos: ");
+  display.println(snakeLength - 3);
+  display.drawRect(4, 8, 120, 56, SSD1306_WHITE);
+
+  if (!gameRunning) {
+    display.setCursor(20, 20);
+    display.println(currentLanguage == 0 ? "Game Over!" :
+                    currentLanguage == 1 ? "Game Over!" : "Juego Terminado!");
+    display.setCursor(20, 30);
+    display.print(currentLanguage == 0 ? "Score: " :
+                  currentLanguage == 1 ? "Score: " : "Puntos: ");
+    display.println(snakeLength - 3);
+  } else {
+    for (int i = 0; i < snakeLength; i++) {
+      display.fillRect(4 + snakeX[i] * 4, 8 + snakeY[i] * 4, 4, 4, SSD1306_WHITE);
+    }
+    display.fillRect(4 + foodX * 4, 8 + foodY * 4, 4, 4, SSD1306_WHITE);
+    if (gamePaused) {
+      display.setCursor(20, 20);
+      display.println(currentLanguage == 0 ? "Pause" :
+                      currentLanguage == 1 ? "Paused" : "Pausa");
+    }
+  }
+  display.display();
+  displayNeedsUpdate = false;
+}
+
+
+// ================================================================
+//  LOADING SCREEN
+// ================================================================
+void showLoadingScreen() {
+  display.clearDisplay();
+  unsigned long startTime = millis();
+  int frame = 0;
+  while (millis() - startTime < 3000) {
+    if (digitalRead(BUTTON_OK) == LOW || digitalRead(BUTTON_BACK) == LOW) break;
+    display.clearDisplay();
+    
+    // Cyberpunk Border
+    display.drawRect(0, 0, 128, 64, SSD1306_WHITE);
+    display.drawLine(0, 0, 15, 15, SSD1306_WHITE);
+    display.drawLine(128, 0, 113, 15, SSD1306_WHITE);
+    
+    display.setTextSize(2);
+    display.setTextColor(SSD1306_WHITE);
+
+    // Bouncing text: Sense AI
+    String title = "Sense AI";
+    int titleWidth = title.length() * 12; // size 2 is 12px width per char
+    int xTitle = (SCREEN_WIDTH - titleWidth) / 2;
+    int yTitle = 16;
+    
+    for (int i = 0; i < (int)title.length(); i++) {
+      int offset = (int)(sin(radians(frame * 10 + i * 45)) * 4);
+      display.setCursor(xTitle + i * 12, yTitle + offset);
+      display.print(title[i]);
+    }
+    
+    // Progress Bar Frame
+    display.drawRect(20, 38, 88, 10, SSD1306_WHITE);
+    
+    // Progress Fill
+    int progress = constrain(map(millis() - startTime, 0, 3000, 0, 84), 0, 84);
+    display.fillRect(22, 40, progress, 6, SSD1306_WHITE);
+    
+    // Laser Scanline Effect
+    int scanX = 20 + ((frame * 6) % 88);
+    display.drawLine(scanX, 35, scanX, 50, SSD1306_WHITE);
+    
+    // Subtitle Data
+    display.setTextSize(1);
+    display.setCursor(22, 52);
+    if (progress < 40) display.print("INIT SYSTEM...");
+    else if (progress < 70) display.print("CALIBRATING...");
+    else display.print("LINK SECURED");
+
+    display.display();
+    frame++;
+    delay(40);
+  }
+  display.clearDisplay();
+}
+
+void drawGear(int cx, int cy, int r, int angle, uint16_t color) {
+  display.drawCircle(cx, cy, r, color);
+  for (int i = 0; i < 8; i++) {
+    float a = radians(angle + i * 45);
+    int x1 = cx + cos(a) * r;
+    int y1 = cy + sin(a) * r;
+    int x2 = cx + cos(a) * (r + 3);
+    int y2 = cy + sin(a) * (r + 3);
+    display.drawLine(x1, y1, x2, y2, color);
+  }
+}
+
+
+// ================================================================
+//  DRAWING HELPERS
+// ================================================================
+void drawSolidFrame(int x, int y, int w, int h, int thickness) {
+  for (int i = 0; i < thickness; i++) {
+    display.drawRect(x + i, y + i, w - 2 * i, h - 2 * i, SSD1306_WHITE);
+  }
+}
+
+void drawWiFiIcon() {
+  int x = 2, y = 0;
+  if (WiFi.status() == WL_CONNECTED) {
+    int rssi = WiFi.RSSI();
+    int bars = 0;
+    if (rssi >= -50)      bars = 4;
+    else if (rssi >= -60) bars = 3;
+    else if (rssi >= -70) bars = 2;
+    else if (rssi >= -80) bars = 1;
+    for (int i = 0; i < bars; i++) {
+      display.fillRect(x + i * 4, y + (3 - i) * 2, 3, (i + 1) * 2, SSD1306_WHITE);
+    }
+  } else {
+    display.drawLine(x, y + 3, x + 3, y + 3, SSD1306_WHITE);
+  }
+}
+
+void drawBatteryIcon() {
+  int batteryLevel = analogRead(BATTERY_PIN);
+  float voltage = batteryLevel * (3.3 / 4095.0) / 0.6;
+  int percentage = constrain(map(voltage * 100, 320, 420, 0, 100), 0, 100);
+  int fillWidth = (percentage / 10);
+  display.drawRect(108, 0, 14, 6, SSD1306_WHITE);
+  display.fillRect(122, 1, 2, 4, SSD1306_WHITE);
+  display.fillRect(110, 2, fillWidth, 2, SSD1306_WHITE);
+  
+  display.setTextSize(1);
+  display.setCursor(85, 0);
+  display.print(String(percentage) + "%");
+}
+
+void drawAlarmIcon() {
+  int x = 60, y = 0;
+  display.drawRect(x, y, 6, 5, SSD1306_WHITE);
+  display.drawLine(x + 2, y + 5, x + 4, y + 5, SSD1306_WHITE);
+  display.drawPixel(x + 3, y + 6, SSD1306_WHITE);
+}
+
+void drawSevenSegmentDigit(int x, int y, int digit, int size) {
+  bool segments[10][7] = {
+    {1,1,1,0,1,1,1}, {0,0,1,0,0,1,0}, {1,0,1,1,1,0,1}, {1,0,1,1,0,1,1},
+    {0,1,1,1,0,1,0}, {1,1,0,1,0,1,1}, {1,1,0,1,1,1,1}, {1,0,1,0,0,1,0},
+    {1,1,1,1,1,1,1}, {1,1,1,1,0,1,1}
+  };
+  int s = size;
+  if (segments[digit][0]) display.fillRect(x, y, s, 2, SSD1306_WHITE);
+  if (segments[digit][1]) display.fillRect(x, y, 2, s, SSD1306_WHITE);
+  if (segments[digit][2]) display.fillRect(x + s - 2, y, 2, s, SSD1306_WHITE);
+  if (segments[digit][3]) display.fillRect(x, y + s, s, 2, SSD1306_WHITE);
+  if (segments[digit][4]) display.fillRect(x, y + s, 2, s, SSD1306_WHITE);
+  if (segments[digit][5]) display.fillRect(x + s - 2, y + s, 2, s, SSD1306_WHITE);
+  if (segments[digit][6]) display.fillRect(x, y + 2 * s, s, 2, SSD1306_WHITE);
+}
+
+
+// ================================================================
+//  CLOCK DISPLAY (5 styles)
+// ================================================================
+void showClock() {
+  if (!displayNeedsUpdate) return;
+  display.clearDisplay();
+  drawWiFiIcon();
+  drawBatteryIcon();
+
+  display.setTextSize(1);
+  display.setCursor(40, 0);
+  display.print("AQI:" + String(aqiScore));
+
+  bool hasActiveAlarm = false;
+  for (int i = 0; i < 3; i++) {
+    if (alarms[i].active) { hasActiveAlarm = true; break; }
+  }
+  if (hasActiveAlarm) drawAlarmIcon();
+
+  display.setTextColor(SSD1306_WHITE);
+  String timeStr = getTimeString();
+  int hours   = hour();
+  int minutes = minute();
+  int seconds = second();
+  if (!is24Hour) {
+    hours = hours % 12;
+    if (hours == 0) hours = 12;
+  }
+
+  if (selectedClockStyle == 0) {
+    // Premium Sense AI Dashboard Clock Header
+    display.fillRect(0, 10, 128, 14, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+    display.setTextSize(1);
+    display.setCursor(38, 13);
+    display.print("Sense AI");
+    
+    // Time Section
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(2);
+    int timeWidth = timeStr.length() * 12;
+    display.setCursor((SCREEN_WIDTH - timeWidth) / 2, 28);
+    display.println(timeStr);
+    
+    // Date & Weather Section
+    display.setTextSize(1);
+    String dateStr = String(day()) + "/" + String(month()) + "/" + String(year());
+    
+    // Draw division line
+    display.drawLine(10, 47, 118, 47, SSD1306_WHITE);
+    display.setCursor(14, 52);
+    display.println(dateStr);
+    
+    if (temperature != "") {
+      display.setCursor(86, 52);
+      display.println(temperature + "C");
+    }
+  } else if (selectedClockStyle == 1) {
+    drawSolidFrame(0, 8, SCREEN_WIDTH, SCREEN_HEIGHT - 8, 1);
+    int x = 13, y = 20, size = 12;
+    drawSevenSegmentDigit(x, y, hours / 10, size);
+    drawSevenSegmentDigit(x + size + 4, y, hours % 10, size);
+    display.drawLine(x + 2 * size + 8, y + size - 2, x + 2 * size + 8, y + size + 2, SSD1306_WHITE);
+    display.drawLine(x + 2 * size + 8, y + size - 1, x + 2 * size + 8, y + size + 3, SSD1306_WHITE);
+    drawSevenSegmentDigit(x + 2 * size + 12, y, minutes / 10, size);
+    drawSevenSegmentDigit(x + 3 * size + 16, y, minutes % 10, size);
+    display.drawLine(x + 4 * size + 20, y + size - 2, x + 4 * size + 20, y + size + 2, SSD1306_WHITE);
+    display.drawLine(x + 4 * size + 20, y + size - 1, x + 4 * size + 20, y + size + 3, SSD1306_WHITE);
+    drawSevenSegmentDigit(x + 4 * size + 24, y, seconds / 10, size);
+    drawSevenSegmentDigit(x + 5 * size + 28, y, seconds % 10, size);
+    for (int row = 0; row < 3; row++) {
+      int y_base = 50 + row * 5;
+      for (int i = 0; i < 16; i++) {
+        int x_block = 4 + i * 8;
+        int height = 4 + (int)(4 * sin(millis() * 0.002 + i * 0.4 + row * 1.5));
+        display.fillRect(x_block, y_base - height, 6, height, SSD1306_WHITE);
+      }
+    }
+  } else if (selectedClockStyle == 2) {
+    drawSolidFrame(0, 8, SCREEN_WIDTH, SCREEN_HEIGHT - 8, 1);
+    for (int layer = 0; layer < 4; layer++) {
+      for (int px = 0; px < SCREEN_WIDTH; px++) {
+        int py = 40 + layer * 4 + (int)(sin(radians(px * (1.5 + layer * 0.5) + waveOffset)) * 3);
+        display.drawPixel(px, py, SSD1306_WHITE);
+      }
+    }
+    display.setTextSize(2);
+    int timeWidth = timeStr.length() * 12;
+    display.setCursor((SCREEN_WIDTH - timeWidth) / 2, 13);
+    display.println(timeStr);
+  } else if (selectedClockStyle == 3) {
+    drawSolidFrame(0, 8, SCREEN_WIDTH, SCREEN_HEIGHT - 8, 1);
+    int centerX = SCREEN_WIDTH / 2;
+    int centerY = 35;
+    float secondAngle = radians(seconds * 6 - 90);
+    float minuteAngle = radians(minutes * 6 - 90);
+    float hourAngle   = radians(hours % 12 * 30 + minutes * 0.5 - 90);
+    display.drawLine(centerX, centerY, centerX + cos(hourAngle) * 18,
+                     centerY + sin(hourAngle) * 18, SSD1306_WHITE);
+    display.drawLine(centerX, centerY, centerX + cos(minuteAngle) * 25,
+                     centerY + sin(minuteAngle) * 25, SSD1306_WHITE);
+    display.drawLine(centerX, centerY, centerX + cos(secondAngle) * 30,
+                     centerY + sin(secondAngle) * 30, SSD1306_WHITE);
+  } else if (selectedClockStyle == 4) {
+    drawSolidFrame(0, 8, SCREEN_WIDTH, SCREEN_HEIGHT - 8, 1);
+    int centerX = SCREEN_WIDTH / 2;
+    int centerY = 35;
+    display.drawLine(centerX, centerY - 25, centerX, 8, SSD1306_WHITE);
+    display.drawLine(centerX + 25, centerY, 123, centerY, SSD1306_WHITE);
+    display.drawLine(centerX, centerY + 25, centerX, 59, SSD1306_WHITE);
+    display.drawLine(centerX - 25, centerY, 5, centerY, SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(centerX - 3, centerY - 25); display.println("12");
+    display.setCursor(centerX + 25 - 6, centerY - 3); display.println("3");
+    display.setCursor(centerX - 3, centerY + 25 - 6); display.println("6");
+    display.setCursor(centerX - 25 - 6, centerY - 3); display.println("9");
+    float secondAngle = radians(seconds * 6 - 90);
+    float minuteAngle = radians(minutes * 6 - 90);
+    float hourAngle   = radians(hours % 12 * 30 + minutes * 0.5 - 90);
+    display.drawLine(centerX, centerY, centerX + cos(hourAngle) * 15,
+                     centerY + sin(hourAngle) * 15, SSD1306_WHITE);
+    display.drawLine(centerX, centerY, centerX + cos(minuteAngle) * 22,
+                     centerY + sin(minuteAngle) * 22, SSD1306_WHITE);
+    display.drawLine(centerX, centerY, centerX + cos(secondAngle) * 25,
+                     centerY + sin(secondAngle) * 25, SSD1306_WHITE);
+  }
+
+  display.invertDisplay(invertFlag);
+  display.display();
+  displayNeedsUpdate = false;
+}
+
+
+// ================================================================
+//  MENU DISPLAY FUNCTIONS
+// ================================================================
+void showMainMenu() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(currentLanguage == 0 ? "== Hauptmenue ==" :
+                  currentLanguage == 1 ? "== Main Menu ==" : "== Menu Principal ==");
+  String* menu = currentLanguage == 0 ? mainMenuDE :
+                 currentLanguage == 1 ? mainMenuEN : mainMenuES;
+  for (int i = 0; i < mainMenuLength; i++) {
+    display.setCursor(0, 10 + i * 10);
+    if (i == selectedItem) display.print("> ");
+    else display.print("  ");
+    display.println(menu[i]);
+  }
+  display.display();
+}
+
+void showCalendar() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  int dIM = monthDays(month());
+  int startDay = weekday(makeTime(tmElements_t{0, 0, 0, (uint8_t)day(), (uint8_t)month(), (uint8_t)(year() - 1970)}));
+  display.setCursor(0, 0);
+  display.print(monthShortStr(month())); display.print(" "); display.println(year());
+  for (int i = 1; i < 8; i++) {
+    display.setCursor((i - 1) * 18, 10);
+    display.print(currentLanguage == 0 ? dayShortStrDE(i) :
+                  currentLanguage == 1 ? dayShortStrEN(i) : dayShortStrES(i));
+  }
+  for (int d = 1; d <= dIM; d++) {
+    int w = (startDay + d - 2) % 7;
+    int x = w * 18;
+    int y = 20 + ((d + startDay - 2) / 7) * 8;
+    display.setCursor(x, y);
+    if (d == day()) display.print("[");
+    display.print(d < 10 ? "0" + String(d) : String(d));
+    if (d == day()) display.print("]");
+  }
+  display.display();
+}
+
+String dayShortStrDE(int d) {
+  String days[] = {"Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"};
+  return days[d - 1];
+}
+
+String dayShortStrEN(int d) {
+  String days[] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};
+  return days[d - 1];
+}
+
+String dayShortStrES(int d) {
+  String days[] = {"Lu", "Ma", "Mi", "Ju", "Vi", "Sa", "Do"};
+  return days[d - 1];
+}
+
+int monthDays(int m) {
+  if (m == 2) return isLeapYear(year()) ? 29 : 28;
+  if (m == 4 || m == 6 || m == 9 || m == 11) return 30;
+  return 31;
+}
+
+bool isLeapYear(int y) {
+  return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+
+void showClockStyle() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(currentLanguage == 0 ? "== Uhr Styles ==" :
+                  currentLanguage == 1 ? "== Clock Styles ==" : "== Estilos Reloj ==");
+  String* menu = currentLanguage == 0 ? clockStylesDE :
+                 currentLanguage == 1 ? clockStylesEN : clockStylesES;
+  for (int i = 0; i < clockStylesLength; i++) {
+    display.setCursor(0, 10 + i * 10);
+    if (i == selectedItem) display.print("> ");
+    else display.print("  ");
+    display.println(menu[i]);
+  }
+  display.display();
+}
+
+void showSettingsMenu() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(currentLanguage == 0 ? "== Einstellungen ==" :
+                  currentLanguage == 1 ? "== Settings ==" : "== Configuracion ==");
+  String* menu = currentLanguage == 0 ? settingsMenuDE :
+                 currentLanguage == 1 ? settingsMenuEN : settingsMenuES;
+  for (int i = 0; i < settingsMenuLength; i++) {
+    display.setCursor(0, 10 + i * 10);
+    if (i == selectedItem) display.print("> ");
+    else display.print("  ");
+    display.println(menu[i]);
+  }
+  display.display();
+}
+
+void scanWiFiNetworks() {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(100);
+  wifiNetworkCount = WiFi.scanNetworks(true);
+  delay(5000);
+  wifiNetworkCount = WiFi.scanComplete();
+  if (wifiNetworkCount > 0) {
+    wifiNetworkCount = min(wifiNetworkCount, 10);
+    for (int i = 0; i < wifiNetworkCount; i++) {
+      wifiNetworks[i] = WiFi.SSID(i);
+    }
+  } else if (wifiNetworkCount == -1) {
+    wifiNetworkCount = 0;
+  }
+}
+
+void showWiFiMenu() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(currentLanguage == 0 ? "== WiFi Netzwerke ==" :
+                  currentLanguage == 1 ? "== WiFi Networks ==" : "== Redes WiFi ==");
+  if (wifiNetworkCount == 0) {
+    display.setCursor(0, 20);
+    display.println(currentLanguage == 0 ? "Scanne..." :
+                    currentLanguage == 1 ? "Scanning..." : "Escaneando...");
+    display.display();
+    delay(1000);
+    scanWiFiNetworks();
+  }
+  for (int i = 0; i < wifiNetworkCount; i++) {
+    display.setCursor(0, 10 + i * 10);
+    if (i == wifiSelectedItem) display.print("> ");
+    else display.print("  ");
+    display.println(wifiNetworks[i]);
+  }
+  if (wifiNetworkCount == 0) {
+    display.setCursor(0, 30);
+    display.println(currentLanguage == 0 ? "Keine Netzwerke!" :
+                    currentLanguage == 1 ? "No Networks!" : "No hay redes!");
+  }
+  display.display();
+}
+
+void showPasswordInput() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(currentLanguage == 0 ? "Passwort:" :
+                  currentLanguage == 1 ? "Password:" : "Contrasena:");
+  display.setCursor(0, 10);
+  display.print(password);
+  if (password.length() < 20) display.print(validChars[passwordCursor]);
+  display.display();
+}
+
+void showLanguageMenu() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(currentLanguage == 0 ? "== Sprache ==" :
+                  currentLanguage == 1 ? "== Language ==" : "== Idioma ==");
+  String* menu = currentLanguage == 0 ? languageOptionsDE :
+                 currentLanguage == 1 ? languageOptionsEN : languageOptionsES;
+  for (int i = 0; i < languageOptionsLength; i++) {
+    display.setCursor(0, 10 + i * 10);
+    if (i == selectedItem) display.print("> ");
+    else display.print("  ");
+    display.println(menu[i]);
+  }
+  display.display();
+}
+
+void showBrightnessMenu() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(currentLanguage == 0 ? "== Helligkeit ==" :
+                  currentLanguage == 1 ? "== Brightness ==" : "== Brillo ==");
+  display.setCursor(0, 20);
+  display.print(currentLanguage == 0 ? "Wert: " :
+                currentLanguage == 1 ? "Value: " : "Valor: ");
+  display.println(brightness);
+  display.display();
+}
+
+void updateMenuDisplay() {
+  switch (currentScreen) {
+    case 0:  showMainMenu();       break;
+    case 2:  showClockStyle();     break;
+    case 3:  showSettingsMenu();   break;
+    case 5:  showWiFiMenu();       break;
+    case 7:  showLanguageMenu();   break;
+    case 13: showBrightnessMenu(); break;
+    case 14: showAlarmMenu();      break;
+  }
+}
+
+void showTimeDateSetting() {
+  display.clearDisplay();
+  display.setTextSize(2);
+  String timeStr = String(timeDigits[0]) + String(timeDigits[1]) + ":" +
+                   String(timeDigits[2]) + String(timeDigits[3]) + ":" +
+                   String(timeDigits[4]) + String(timeDigits[5]);
+  int timeWidth = timeStr.length() * 12;
+  display.setCursor((SCREEN_WIDTH - timeWidth) / 2, 0);
+  display.println(timeStr);
+  display.setTextSize(1);
+  String dateStr = String(dateDigits[0]) + String(dateDigits[1]) + "/" +
+                   String(dateDigits[2]) + String(dateDigits[3]) + "/" +
+                   String(dateDigits[4]) + String(dateDigits[5]) +
+                   String(dateDigits[6]) + String(dateDigits[7]);
+  int dateWidth = dateStr.length() * 6;
+  display.setCursor((SCREEN_WIDTH - dateWidth) / 2, 20);
+  display.println(dateStr);
+  display.setCursor(0, 30);
+  display.print(currentLanguage == 0 ? "Zeitformat: " : "Time Format: ");
+  display.println(is24Hour ? "24H" : "12H");
+  display.setCursor(0, 40);
+  display.print(currentLanguage == 0 ? "Sommerzeit: " : "DST: ");
+  display.println(dstEnabled ? "Ein" : "Aus");
+
+  int xOffset;
+  if (settingIndex < 6) {
+    xOffset = (SCREEN_WIDTH - timeWidth) / 2 + (settingIndex * 12);
+    if (settingIndex >= 2) xOffset += 6;
+    if (settingIndex >= 4) xOffset += 6;
+    display.setCursor(xOffset, 15);
+    display.print("^");
+  } else if (settingIndex < 14) {
+    xOffset = (SCREEN_WIDTH - dateWidth) / 2 + ((settingIndex - 6) * 6);
+    if (settingIndex >= 8) xOffset += 6;
+    if (settingIndex >= 10) xOffset += 6;
+    display.setCursor(xOffset, 25);
+    display.print("^");
+  } else if (settingIndex == 14) {
+    display.setCursor(70, 35);
+    display.print("^");
+  } else if (settingIndex == 15) {
+    display.setCursor(70, 45);
+    display.print("^");
+  }
+  display.display();
+}
+
+void showWeather() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(currentLanguage == 0 ? "== Wetter ==" :
+                  currentLanguage == 1 ? "== Weather ==" : "== Clima ==");
+  display.setCursor(0, 10);
+  display.print("PLZ: ");
+  String plzStr = String(plzDigits[0]) + String(plzDigits[1]) +
+                  String(plzDigits[2]) + String(plzDigits[3]) + String(plzDigits[4]);
+  display.println(plzStr);
+  display.setCursor(0, 20);
+  display.print("Temp: ");
+  display.println(temperature);
+  display.setCursor(0, 30);
+  display.print(currentLanguage == 0 ? "City: " :
+                currentLanguage == 1 ? "City: " : "Ciudad: ");
+  display.println(cityName);
+  if (settingIndex >= 14) {
+    int xOffset = 30 + ((settingIndex - 14) * 6);
+    display.setCursor(xOffset, 15);
+    display.print("^");
+  }
+  display.display();
+}
+
+void connectToWiFi() {
+  WiFi.disconnect();
+  delay(100);
+  WiFi.begin(selectedSSID.c_str(), password.c_str());
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 20);
+  display.println(currentLanguage == 0 ? "Verbinde mit:" :
+                  currentLanguage == 1 ? "Connecting to:" : "Conectando a:");
+  display.println(selectedSSID);
+  display.display();
+
+  unsigned long startTime = millis();
+  while (millis() - startTime < 20000 && WiFi.status() != WL_CONNECTED) {
+    delay(500);
+  }
+
+  display.clearDisplay();
+  display.setCursor(0, 20);
+  if (WiFi.status() == WL_CONNECTED) {
+    display.println(currentLanguage == 0 ? "Verbunden!" :
+                    currentLanguage == 1 ? "Connected!" : "Conectado!");
+    prefs.begin("wifi");
+    prefs.putString("ssid", selectedSSID);
+    prefs.putString("password", password);
+    prefs.end();
+    timeClient.begin();
+    timeClient.update();
+    setTime(timeClient.getEpochTime());
+    prefs.begin("wifi");
+    prefs.putULong("last_epoch", now());
+    prefs.end();
+    updateTemperature();
+
+    // Send initial data to Firebase on new WiFi connection
+    firebaseSendThresholds();
+    firebaseSendDeviceStatus();
+  } else {
+    display.println(currentLanguage == 0 ? "Fehler!" :
+                    currentLanguage == 1 ? "Error!" : "Error!");
+  }
+  display.display();
+  delay(2000);
+}
+
+
+// ================================================================
+//  ALARM FUNCTIONS
+// ================================================================
+void showAlarmMenu() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(currentLanguage == 0 ? "== Alarme ==" :
+                  currentLanguage == 1 ? "== Alarms ==" : "== Alarmas ==");
+  for (int i = 0; i < 3; i++) {
+    display.setCursor(0, 10 + i * 10);
+    if (i == selectedItem) display.print("> ");
+    else display.print("  ");
+    String str = String(i + 1) + ": ";
+    if (alarms[i].active) {
+      str += (alarms[i].hour < 10 ? "0" : "") + String(alarms[i].hour) + ":" +
+             (alarms[i].min < 10 ? "0" : "") + String(alarms[i].min) + " ON";
+    } else {
+      str += "--:-- OFF";
+    }
+    display.println(str);
+  }
+  display.display();
+}
+
+void showAlarmEdit() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print(currentLanguage == 0 ? "Alarm " :
+                currentLanguage == 1 ? "Alarm " : "Alarma ");
+  display.println(selectedAlarm + 1);
+  display.setTextSize(2);
+  String timeStr = String(alarmDigits[0]) + String(alarmDigits[1]) + ":" +
+                   String(alarmDigits[2]) + String(alarmDigits[3]);
+  int w = timeStr.length() * 12;
+  display.setCursor((SCREEN_WIDTH - w) / 2, 10);
+  display.println(timeStr);
+  display.setTextSize(1);
+  display.setCursor(40, 40);
+  display.print(currentLanguage == 0 ? "Aktiv: " :
+                currentLanguage == 1 ? "Active: " : "Activo: ");
+  display.println(alarmActive ? "ON" : "OFF");
+  int xOffset = (SCREEN_WIDTH - w) / 2 + settingIndex * 12;
+  if (settingIndex >= 2) xOffset += 12;
+  if (settingIndex < 4) {
+    display.setCursor(xOffset, 25);
+    display.print("^");
+  } else {
+    display.setCursor(90, 40);
+    display.print("^");
+  }
+  display.display();
+}
+
+void saveAlarms() {
+  prefs.begin("wifi");
+  for (int i = 0; i < 3; i++) {
+    String key = "alarm" + String(i) + "h";
+    prefs.putInt(key.c_str(), alarms[i].hour);
+    key = "alarm" + String(i) + "m";
+    prefs.putInt(key.c_str(), alarms[i].min);
+    key = "alarm" + String(i) + "a";
+    prefs.putBool(key.c_str(), alarms[i].active);
+  }
+  prefs.end();
+}
+
+

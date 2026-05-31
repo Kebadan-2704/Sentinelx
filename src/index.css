@@ -1,0 +1,168 @@
+@import "tailwindcss";
+
+/* ══════════════════════════════════════════════════════════
+   SentinelX™ Design System — Premium Industrial Dark Theme
+   ══════════════════════════════════════════════════════════ */
+
+@theme {
+  --color-sentinel-900: #0a0a0f;
+  --color-sentinel-850: #0d0d14;
+  --color-sentinel-800: #111118;
+  --color-sentinel-750: #15151e;
+  --color-sentinel-700: #1a1a25;
+  --color-sentinel-600: #22222f;
+  --color-sentinel-500: #2a2a3a;
+  --color-sentinel-400: #3a3a4f;
+  --color-sentinel-300: #555570;
+  --color-sentinel-200: #8888a0;
+  --color-sentinel-100: #b0b0c8;
+  --color-sentinel-50: #e0e0f0;
+
+  --color-risk-critical: #ff2d55;
+  --color-risk-high: #ff6b35;
+  --color-risk-medium: #ffaa00;
+  --color-risk-low: #34c759;
+  --color-risk-normal: #30d158;
+
+  --color-accent-cyan: #00d4ff;
+  --color-accent-emerald: #10b981;
+  --color-accent-violet: #8b5cf6;
+  --color-accent-amber: #f59e0b;
+  --color-accent-rose: #f43f5e;
+
+  --color-glow-cyan: rgba(0, 212, 255, 0.15);
+  --color-glow-emerald: rgba(16, 185, 129, 0.15);
+  --color-glow-rose: rgba(244, 63, 94, 0.15);
+  --color-glow-amber: rgba(245, 158, 11, 0.15);
+
+  --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
+}
+
+/* ── Base Styles ── */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-sentinel-500) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--color-sentinel-500);
+  border-radius: 3px;
+}
+
+body {
+  font-family: var(--font-sans);
+  background: var(--color-sentinel-900);
+  color: var(--color-sentinel-50);
+  overflow-x: hidden;
+}
+
+/* ── Utility Classes ── */
+.glass {
+  background: rgba(17, 17, 24, 0.7);
+  backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.glass-card {
+  background: linear-gradient(135deg, rgba(21, 21, 30, 0.8), rgba(15, 15, 22, 0.6));
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  border-radius: 16px;
+}
+
+.glow-cyan {
+  box-shadow: 0 0 20px rgba(0, 212, 255, 0.15), 0 0 60px rgba(0, 212, 255, 0.05);
+}
+
+.glow-emerald {
+  box-shadow: 0 0 20px rgba(16, 185, 129, 0.15), 0 0 60px rgba(16, 185, 129, 0.05);
+}
+
+.glow-rose {
+  box-shadow: 0 0 20px rgba(244, 63, 94, 0.15), 0 0 60px rgba(244, 63, 94, 0.05);
+}
+
+.glow-amber {
+  box-shadow: 0 0 20px rgba(245, 158, 11, 0.15), 0 0 60px rgba(245, 158, 11, 0.05);
+}
+
+.gradient-border {
+  position: relative;
+}
+
+.gradient-border::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(135deg, rgba(0, 212, 255, 0.3), rgba(139, 92, 246, 0.3));
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+/* ── Animations ── */
+@keyframes pulse-glow {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+
+@keyframes scan-line {
+  0% { transform: translateY(-100%); }
+  100% { transform: translateY(100%); }
+}
+
+@keyframes float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-10px); }
+}
+
+@keyframes shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+.animate-pulse-glow {
+  animation: pulse-glow 2s ease-in-out infinite;
+}
+
+.animate-float {
+  animation: float 6s ease-in-out infinite;
+}
+
+.animate-shimmer {
+  background: linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.05) 50%, transparent 100%);
+  background-size: 200% 100%;
+  animation: shimmer 2s infinite;
+}
+
+/* ── Skeleton Loader ── */
+.skeleton {
+  background: linear-gradient(90deg, var(--color-sentinel-700) 25%, var(--color-sentinel-600) 50%, var(--color-sentinel-700) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.5s infinite;
+  border-radius: 8px;
+}
+
+/* ── Chart Customizations ── */
+.recharts-tooltip-wrapper {
+  outline: none !important;
+}
+
+.recharts-default-tooltip {
+  background: var(--color-sentinel-800) !important;
+  border: 1px solid var(--color-sentinel-600) !important;
+  border-radius: 12px !important;
+  padding: 12px !important;
+}
